@@ -179,14 +179,23 @@ def test_revise_record_and_relate_r2_v2_inference_and_invariants(tmp_path: Path)
     assert c["node_id"] is None
     assert any("visibility_normalized" in w for w in c.get("warnings", []))
 
-    # 1. Revise wording only (no preset, no affected_scope_mode) -> reword/none + preserves execution_refs
+    # 1. Explicit change_kind='reword' with shorthand K-NNN@1 -> reword/none + preserves execution_refs;
+    #    bare K-NNN without @rev is rejected to preserve optimistic concurrency across concurrent nodes.
+    with pytest.raises(ValidationError):
+        call(
+            "memory_write",
+            action="revise",
+            contract_version="r2-v2",
+            fields={"ref": c["knowledge_id"], "changes": {"statement": "stale bare overwrite"}, "reason": "must fail"},
+        )
     r2 = call(
         "memory_write",
         action="revise",
         contract_version="r2-v2",
         fields={
-            "ref": c["knowledge_id"],  # bare K-NNN
+            "ref": f"{c['knowledge_id']}@1",  # shorthand K-NNN@1
             "changes": {"statement": "Bound holds strictly for all n>=1", "relations": [{"type": "complement", "target": q["knowledge_id"]}]},
+            "change_kind": "reword",
             "reason": "clarify wording",
         },
     )
@@ -196,21 +205,72 @@ def test_revise_record_and_relate_r2_v2_inference_and_invariants(tmp_path: Path)
     assert r2["applied"]["sources"] == "preserved"
     assert len(r2["execution_refs"]) == 1
 
-    # 2. Revise scope -> infers narrow/versions/[K@2] + preserves execution_refs
-    r3 = call(
+    # 1b. Unspecified statement change (e.g. sign flip) defaults to correct/versions + drops stale execution_refs + marks downstream impacts
+    dep = call(
+        "memory_write",
+        action="record",
+        contract_version="r2-v2",
+        fields={"kind": "hypothesis", "statement": "Downstream corollary", "visibility": "project", "dependencies": [r2["ref"]]},
+    )
+    r_flip = call(
         "memory_write",
         action="revise",
         contract_version="r2-v2",
         fields={
             "ref": r2["ref"],
+            "changes": {"statement": "Bound FAILS for n>=1"},
+            "reason": "counterexample found",
+        },
+    )
+    assert r_flip["applied"]["change_kind"] == "correct"
+    assert r_flip["applied"]["affected_scope_mode"] == "versions"
+    assert r_flip["applied"]["affected_scope"] == [r2["ref"]]
+    assert r_flip["execution_refs"] == []
+    store = svc.stores[str(root.resolve())]
+    with store._read() as db:
+        assert db.execute("SELECT COUNT(*) FROM knowledge_impacts WHERE affected_version=?", (dep["ref"],)).fetchone()[0] == 1
+
+    # Restore execution_refs on r_flip's successor for step 2 scope narrowing check
+    r_base = call(
+        "memory_write",
+        action="revise",
+        contract_version="r2-v2",
+        fields={"ref": r_flip["ref"], "changes": {"statement": "Bound holds for n>=1"}, "execution_refs": ["session:ses_n1"], "reason": "restore"},
+    )
+
+    # 2. Revise scope -> infers narrow/versions/[r_base] + preserves execution_refs
+    r3 = call(
+        "memory_write",
+        action="revise",
+        contract_version="r2-v2",
+        fields={
+            "ref": r_base["ref"],
             "changes": {"scope": {"regime": "n>=2"}},
             "reason": "restrict regime",
         },
     )
     assert r3["applied"]["change_kind"] == "narrow"
     assert r3["applied"]["affected_scope_mode"] == "versions"
-    assert r3["applied"]["affected_scope"] == [r2["ref"]]
+    assert r3["applied"]["affected_scope"] == [r_base["ref"]]
     assert r3["applied"]["sources"] == "preserved"
+
+    # 2b. Retrying relate with bare K-NNN and the same operation_id returns the idempotent cached response cleanly
+    op_req = {
+        "method": "relate",
+        "session_id": "ses_main",
+        "host_id": "opencode",
+        "contract_version": "r2-v2",
+        "operation_id": "op-relate-bare-idem",
+        "transport_id": "tr-1",
+        "source_ref": dep["knowledge_id"],
+        "target_ref": c["knowledge_id"],
+        "label": "complements",
+        "note": "Idempotent retry check",
+        "model_call": True,
+    }
+    first_rel = svc.handle(op_req)["value"]
+    retry_rel = svc.handle({**op_req, "transport_id": "tr-2"})["value"]
+    assert retry_rel["ref"] == first_rel["ref"]
 
     # 3. Revise evidence_refs -> infers correct/versions/[K@3] + does NOT preserve stale execution_refs
     r4 = call(

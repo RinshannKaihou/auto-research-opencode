@@ -828,9 +828,10 @@ class MemoryStore:
         self._reject_asserted_at(fields)
         asserted_at = asserted_at or self._offline_asserted_at(request_id)
         is_v2 = fields.get("_contract_version") == "r2-v2"
+        allow_bare_ref = bool(is_v2 and fields.get("_allow_bare_ref"))
         raw_ref = _require_text(fields.get("ref"), "ref")
         ref = frozen_refs.canonicalize_ref(raw_ref) if is_v2 else raw_ref
-        bare_rev_ref = is_v2 and isinstance(ref, str) and ref.startswith("knowledge/") and "@" not in ref
+        bare_rev_ref = allow_bare_ref and isinstance(ref, str) and ref.startswith("knowledge/") and "@" not in ref
         if bare_rev_ref:
             kid = ref[len("knowledge/"):]
             if not re.fullmatch(r"K-\d+", kid):
@@ -988,9 +989,12 @@ class MemoryStore:
                         inferred_scope = []
                 else:
                     # Pure deterministic diff inference when neither kind nor scope declared.
+                    # Never silently assume a changed natural-language statement is a no-impact reword;
+                    # authors doing pure wording edits declare change_kind='reword' explicitly.
                     substantive = any(value[k] != current[k] for k in ("evidence_refs", "dependencies", "checks"))
+                    statement_changed = value["statement"] != current["statement"]
                     narrowed = any(value[k] != current[k] for k in ("scope", "conditions"))
-                    if substantive:
+                    if substantive or statement_changed:
                         inferred_kind = "correct"
                         inferred_mode = inferred_mode or "versions"
                         if inferred_mode == "versions" and not inferred_scope:
@@ -1017,7 +1021,12 @@ class MemoryStore:
                         value[k] == current[k]
                         for k in ("evidence_refs", "dependencies", "motivated_by", "checks")
                     )
-                    preserve = ("execution_refs" not in payload) and sources_unchanged and bool(current.get("execution_refs"))
+                    preserve = (
+                        inferred_kind in {"reword", "narrow"}
+                        and ("execution_refs" not in payload)
+                        and sources_unchanged
+                        and bool(current.get("execution_refs"))
+                    )
             else:
                 change_fields = payload
                 preserve = revision_presets.sources(payload, current, value)

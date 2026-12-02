@@ -75,7 +75,7 @@ def _validate_specialist_source(db, root, source_ref, resolved, spec_tid, *, com
     }
 
 
-def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, content_identities=None):
+def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, content_identities=None, *, complete=True):
     """Use ledger and host observations; never accept a caller's model identity."""
     source = frozen_refs.resolve(db, root, source_ref)
     target = frozen_refs.resolve(db, root, target_ref) if frozen_refs.is_frozen(target_ref) else None
@@ -120,18 +120,26 @@ def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, co
     parsed = frozen_refs.parse(source_ref)
     association = attempt = role = context_mode = message_id = published_at = None
     assigned_inputs = effective_tools = None
+    spec_incomplete = False
     if specialist_task_id:
         task = db.execute('SELECT * FROM specialist_tasks WHERE task_id=?', (specialist_task_id,)).fetchone()
         result = json.loads(task['result'] or '{}') if task else {}
         artifact = result.get('artifact') or {}
-        if not task or task['state'] != 'completed' or not task['exit_verified'] or not source.get('object') or artifact.get('version') != source['object']['version']:
+        if not task or not source.get('object') or artifact.get('version') != source['object']['version']:
             raise ValidationError('Specialist report does not match a verified completed specialist output')
         opened_spec, spec_path = frozen_refs.open(db, root, source_ref)
         if opened_spec['outcome'] != 'resolved' or not spec_path or not spec_path.is_file():
             raise ValidationError('Specialist review report could not be opened')
         spec_text, spec_meta = _extract_specialist_report_body(spec_path)
-        if not spec_text or (spec_meta and (spec_meta.get('incomplete') or spec_meta.get('unverified'))):
+        if not spec_text:
             raise ValidationError('Specialist report is empty, incomplete, or unverified')
+        spec_incomplete = bool(
+            task['state'] != 'completed'
+            or not task['exit_verified']
+            or (spec_meta and (spec_meta.get('incomplete') or spec_meta.get('unverified')))
+        )
+        if complete and spec_incomplete:
+            raise ValidationError('Specialist report does not match a verified completed specialist output')
         association = db.execute('SELECT * FROM associations WHERE session_id=? ORDER BY rowid DESC LIMIT 1', (task['child_session_id'],)).fetchone()
         role, context_mode = 'specialist', task['context_mode']
         assigned_inputs = json.loads(task['inputs'])
@@ -188,7 +196,8 @@ def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, co
             'author_model':author_model, 'same_model_as_author':same_model,
             'assigned_inputs':assigned_inputs, 'effective_tools':effective_tools, 'observed_execution_tools':observed_tools,
             'shared_research_context': False if context_mode == 'blind' else True if role in {'main', 'node_core', 'specialist'} else None,
-            'same_session_as_author': reviewer == author_session if reviewer and author_session else None}
+            'same_session_as_author': reviewer == author_session if reviewer and author_session else None,
+            **({'specialist_incomplete': True} if spec_incomplete else {})}
 
 
 def candidate(db, todo_id, kind, ref, node_id, at):
@@ -653,7 +662,7 @@ class ReviewStore:
                 spec_check = _validate_specialist_source(
                     db, self.root, report, resolved, spec_tid, complete=complete
                 )
-            identity = assessment_identity(db, self.root, report, row['target_ref'], spec_tid, content_identities) if review_type else None
+            identity = assessment_identity(db, self.root, report, row['target_ref'], spec_tid, content_identities, complete=complete) if review_type else None
             snapshot_payload = {'result': result, 'complete': complete}
             if spec_tid:
                 snapshot_payload['specialist_task_id'] = spec_tid
@@ -713,13 +722,7 @@ class ReviewStore:
             if db.execute('PRAGMA user_version').fetchone()[0] < 11:
                 return {'available': False, 'reason':'requires_migration', 'items':[], 'cursor':None, 'total':None}
             project = self._project(db)['project_id']
-            if cursor:
-                if cursor['project_id'] != project or cursor['collection'] != collection:
-                    raise ValidationError('read_view_changed: review cursor belongs to another project/collection')
-                if any(key in filters and filters[key] != value for key,value in cursor['filters'].items()):
-                    raise ValidationError('read_view_changed: review filters changed')
-                filters = cursor['filters']
-            if collection == 'review_obligations':
+            if collection in {'review_obligations', 'review_events'}:
                 if 'node_id' in filters:
                     node_owner = f"node:{filters.pop('node_id')}"
                     if 'scope_owner' in filters and filters['scope_owner'] != node_owner:
@@ -727,29 +730,43 @@ class ReviewStore:
                     filters['scope_owner'] = node_owner
                 if 'target_ref' in filters and isinstance(filters['target_ref'], str):
                     filters['target_ref'] = frozen_refs.canonicalize_ref(filters['target_ref'])
+            cursor_reset = False
+            if cursor:
+                if cursor['project_id'] != project or cursor['collection'] != collection:
+                    raise ValidationError('read_view_changed: review cursor belongs to another project/collection')
+                cur_filters = dict(cursor.get('filters') or {})
+                if not filters:
+                    filters = cur_filters
+                elif filters != cur_filters:
+                    cursor = None
+                    cursor_reset = True
             allowed = (
                 {'node_id', 'trigger_kind'}
                 if collection == 'review_candidates'
                 else {'generation', 'scope_owner', 'state', 'target_ref', 'change_id', 'obligation_id'}
                 if collection == 'review_obligations'
-                else {'obligation_id', 'target_ref'}
+                else {'obligation_id', 'target_ref', 'scope_owner', 'state'}
             )
             if set(filters) - allowed:
                 raise ValidationError('Unsupported review filters')
-            if collection == 'review_events' and 'target_ref' in filters:
-                target_filter = frozen_refs.canonicalize_ref(filters.pop('target_ref'))
-                clauses = [f'e.{key}=?' for key in filters] + ['o.target_ref=?']
-                params = (*filters.values(), target_filter)
+            if collection == 'review_events' and any(k in filters for k in ('target_ref', 'scope_owner', 'state')):
+                clauses = []
+                params_list = []
+                for key, val in filters.items():
+                    if key in {'target_ref', 'scope_owner', 'state'}:
+                        clauses.append(f'o.{key}=?')
+                    else:
+                        clauses.append(f'e.{key}=?')
+                    params_list.append(val)
                 rows = [
                     dict(r)
                     for r in db.execute(
                         f'SELECT e.rowid AS _row,e.* FROM review_lifecycle_events e '
                         f'JOIN review_obligations o USING(obligation_id) '
                         f'WHERE {" AND ".join(clauses)} ORDER BY e.rowid',
-                        params,
+                        tuple(params_list),
                     )
                 ]
-                filters = {**filters, 'target_ref': target_filter}
             else:
                 clause = ' AND '.join(f'{key}=?' for key in filters) or '1'
                 rows = [dict(r) for r in db.execute(f'SELECT rowid AS _row,* FROM {tables[collection]} WHERE {clause} ORDER BY rowid', tuple(filters.values()))]
@@ -771,6 +788,9 @@ class ReviewStore:
                         if key in value:
                             value[key] = json.loads(value[key])
                 items.append(value)
-            return {'available':True, 'items':items, 'total':len(rows), 'cursor':
+            result = {'available':True, 'items':items, 'total':len(rows), 'cursor':
                 {'project_id':project,'collection':collection,'filters':filters,'fingerprint':fingerprint,'offset':offset+limit}
                 if offset+limit<len(rows) else None}
+            if cursor_reset:
+                result['cursor_reset'] = True
+            return result

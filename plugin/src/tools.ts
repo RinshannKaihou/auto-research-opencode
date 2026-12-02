@@ -284,15 +284,21 @@ function narrow(
 const SLIM_STATUS: Spec = { type: 'string', enum: ['proposed', 'working', 'disputed', 'superseded', 'retracted'] }
 const SLIM_EXECUTION_REFS: Spec = { type: 'array', items: { type: 'string' } }
 const SLIM_CHECKS: Spec = { type: 'array', items: { type: 'object', additionalProperties: true, properties: {} } }
+const SLIM_RELATIONS: Spec = {
+  type: 'array',
+  items: { type: 'object', properties: { type: { type: 'string' }, target: { type: 'string' } } },
+}
 TOOLS.push(
   narrow('record','Record sourced knowledge (claims/observations/lessons need evidence_refs; visibility="project" for project scope).',
-    ['kind','statement','node_id','visibility','scope','conditions','evidence_refs','dependencies','motivated_by','relations'],['kind','statement'],{
+    ['kind','statement','node_id','visibility','scope','conditions','evidence_refs','dependencies','motivated_by'],['kind','statement'],{
+      relations: SLIM_RELATIONS,
       checks: SLIM_CHECKS,
       status: SLIM_STATUS,
       execution_refs: SLIM_EXECUTION_REFS,
     },'r2-v2'),
-  narrow('revise','Revise knowledge; host infers change_kind/scope from changes and preserves unchanged execution_refs.',
-    ['ref','changes','reason','change_kind','relations'],['ref','changes','reason'],{
+  narrow('revise','Revise K-NNN@rev; statement changes default to correct/versions unless change_kind="reword".',
+    ['ref','changes','reason','change_kind'],['ref','changes','reason'],{
+      relations: SLIM_RELATIONS,
       invalidates:{type:'array',items:{type:'string'},description:'Prior refs invalidated.'},
       execution_refs: SLIM_EXECUTION_REFS,
     },'r2-v2'),
@@ -583,7 +589,7 @@ export function narrowModeTools(
 ): void {
   const isMain = opts.role === "main"
   const queryTool = tools.research_query
-  if (queryTool && (!isMain || (!opts.explorationActive && !opts.evidenceContract))) {
+  if (queryTool && (opts.role === "specialist" || (!opts.explorationActive && !opts.evidenceContract))) {
     const spec = TOOLS.find((t) => t.name === "research_query")!.parameters
     queryTool.input = parameters(
       Object.fromEntries(DEFAULT_QUERY_KEYS.map((key) => [key, spec[key]])),

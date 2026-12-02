@@ -28,10 +28,44 @@ class AdoptionStore:
         label = canonical_relation_label(raw_label) if is_v2 else raw_label
         if not isinstance(label, str) or not label.strip():
             raise ValidationError('label must be nonempty text')
-        source = self._resolve_relate_ref(fields['source_ref']) if is_v2 else fields['source_ref']
-        target = self._resolve_relate_ref(fields['target_ref']) if is_v2 else fields['target_ref']
+        canon_source = frozen_refs.canonicalize_ref(fields['source_ref']) if is_v2 else fields['source_ref']
+        canon_target = frozen_refs.canonicalize_ref(fields['target_ref']) if is_v2 else fields['target_ref']
         if not isinstance(fields.get('note'), str) or not fields['note'].strip():
             raise ValidationError('Typed relation requires a rationale')
+        if is_v2 and isinstance(canon_source, str) and canon_source.startswith('knowledge/') and label in {
+            'grounded_in', 'motivated_by', 'answers', 'supersedes', 'complements', 'challenges'
+        }:
+            revision = fields.get('revision')
+            allowed = {'change_kind', 'affected_scope_mode', 'affected_scope', 'execution_refs', 'preserve_sources', 'no_new_evidence'}
+            if revision is None:
+                if label == 'supersedes':
+                    revision = {
+                        'change_kind': 'correct',
+                        'affected_scope_mode': 'versions',
+                        'affected_scope': [],
+                    }
+                else:
+                    revision = {
+                        'change_kind': 'reword',
+                        'affected_scope_mode': 'none',
+                        'affected_scope': [],
+                    }
+                value = dict(ref=canon_source, changes={}, reason=fields['note'], **revision,
+                             _contract_version='r2-v2', _allow_bare_ref=True)
+            else:
+                if not isinstance(revision, dict) or set(revision) - allowed:
+                    raise ValidationError('Typed knowledge relation requires explicit revision fields')
+                source = self._resolve_relate_ref(fields['source_ref'])
+                value = dict(ref=source, changes={}, reason=fields['note'], preset='custom', **revision,
+                             _contract_version='r2-v1')
+            if label == 'motivated_by':
+                value['_append_motivation'] = canon_target if value.get('_contract_version') == 'r2-v2' else self._resolve_relate_ref(fields['target_ref'])
+            else:
+                tgt = canon_target if value.get('_contract_version') == 'r2-v2' else self._resolve_relate_ref(fields['target_ref'])
+                value['relations'] = [{'type': label, 'target': tgt}]
+            return self.revise_knowledge(value, operation, asserted_at=actor)
+        source = self._resolve_relate_ref(fields['source_ref']) if is_v2 else fields['source_ref']
+        target = self._resolve_relate_ref(fields['target_ref']) if is_v2 else fields['target_ref']
         if label == 'reviews':
             if not {'obligation_id', 'result', 'complete'}.issubset(fields):
                 raise ValidationError('reviews requires obligation_id, result and complete')
