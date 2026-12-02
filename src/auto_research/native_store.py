@@ -82,13 +82,24 @@ from .workflow_store import WorkflowStore, DDL, migrate_schema3
 
 
 def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", strategy="continue",
-                       anchor_ref=None, question_ref=None, root_reason=None, predecessors=None, *, enforce_protocol=False):
+                       anchor_ref=None, question_ref=None, root_reason=None, predecessors=None, *,
+                       enforce_protocol=False, infer_defaults=False):
+    warnings: list[str] = []
     supplied_inputs = inputs is not None
     inputs = [] if inputs is None else inputs
     if not isinstance(inputs, list) or not all(isinstance(item, str) for item in inputs):
         raise ValidationError("inputs must be research reference strings")
+    if infer_defaults:
+        inputs = [frozen_refs.canonicalize_ref(item) for item in inputs]
+        if isinstance(anchor_ref, str):
+            anchor_ref = frozen_refs.canonicalize_ref(anchor_ref)
+        if isinstance(question_ref, str):
+            question_ref = frozen_refs.canonicalize_ref(question_ref)
     if root_reason is not None:
-        root_reason = _text(root_reason, "root_reason")
+        if isinstance(root_reason, str) and not root_reason.strip() and infer_defaults:
+            root_reason = None
+        else:
+            root_reason = _text(root_reason, "root_reason")
     predecessors = [] if predecessors is None else predecessors
     if not isinstance(predecessors, list) or not all(
         isinstance(item, dict) for item in predecessors
@@ -96,13 +107,17 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
         raise ValidationError("predecessors must be a list of declarations")
     if root_reason and predecessors:
         raise ValidationError("Choose exactly one of root_reason or predecessors")
-    if enforce_protocol and not (root_reason or predecessors):
-        raise ValidationError("Choose exactly one of root_reason or predecessors")
+    if not (root_reason or predecessors):
+        if infer_defaults:
+            root_reason = _text(why_now, "why_now")
+        elif enforce_protocol:
+            raise ValidationError("Choose exactly one of root_reason or predecessors")
     fixed_inputs: list[str] = []
     normalized_predecessors = []
     seen_dependencies = set()
     for index, predecessor in enumerate(predecessors):
-        node_id = _text(predecessor.get("node_id"), f"predecessors[{index}].node_id")
+        raw_node_id = _text(predecessor.get("node_id"), f"predecessors[{index}].node_id")
+        node_id = frozen_refs.canonicalize_ref(raw_node_id) if infer_defaults else raw_node_id
         relation_type = predecessor.get("relation_type")
         if relation_type not in {"depends_on", "branches_from", "revises"}:
             raise ValidationError("predecessor relation_type is not allowed")
@@ -118,7 +133,10 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
         if key in seen_dependencies:
             raise ValidationError("Duplicate predecessor declaration")
         seen_dependencies.add(key)
-        refs = [ref.strip() for ref in refs]
+        refs = [
+            frozen_refs.canonicalize_ref(ref.strip()) if infer_defaults else ref.strip()
+            for ref in refs
+        ]
         normalized_predecessors.append(
             {
                 "node_id": node_id,
@@ -132,12 +150,23 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
                 fixed_inputs.append(ref)
     if predecessors:
         if supplied_inputs and inputs != fixed_inputs:
-            raise ValidationError("inputs must exactly match predecessor input_refs")
+            if infer_defaults and set(inputs).issubset(set(fixed_inputs)):
+                warnings.append("inputs_normalized: derived inputs from predecessor input_refs")
+            else:
+                raise ValidationError("inputs must exactly match predecessor input_refs")
         inputs = fixed_inputs
     if strategy not in {"continue", "redirect", "anchor"}:
         raise ValidationError("strategy must be continue, redirect, or anchor")
     if strategy == "anchor" and not anchor_ref:
-        raise ValidationError("anchor strategy requires anchor_ref")
+        if infer_defaults:
+            if question_ref:
+                anchor_ref = question_ref
+                warnings.append("anchor_ref_inferred: defaulted anchor_ref from question_ref")
+            else:
+                strategy = "continue"
+                warnings.append("strategy_normalized: anchor without anchor_ref -> continue")
+        else:
+            raise ValidationError("anchor strategy requires anchor_ref")
     payload = {
         "question": _text(question, "question"),
         "why_now": _text(why_now, "why_now"),
@@ -151,6 +180,8 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
         "root_reason": root_reason,
         "predecessors": normalized_predecessors,
     }
+    if warnings:
+        payload["_warnings"] = warnings
 
     return payload
 
@@ -681,12 +712,15 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
         predecessors: list[dict] | None = None,
         *,
         enforce_protocol: bool = False,
+        infer_defaults: bool = False,
         asserted_at: dict | None = None,
         control_actor: tuple[str, str] | None = None,
         _db: sqlite3.Connection | None = None,
     ) -> dict:
         payload = normalize_proposal(question, why_now, plan, inputs, purpose, strategy, anchor_ref, question_ref,
-                                     root_reason, predecessors, enforce_protocol=enforce_protocol)
+                                     root_reason, predecessors, enforce_protocol=enforce_protocol,
+                                     infer_defaults=infer_defaults)
+        proposal_warnings = payload.pop("_warnings", [])
         inputs, anchor_ref, normalized_predecessors = payload['inputs'], payload['anchor_ref'], payload['predecessors']
 
         def work(db: sqlite3.Connection) -> dict:
@@ -783,6 +817,8 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
                     ),
                 )
             self._event(db, "node.proposed", value)
+            if proposal_warnings:
+                value["warnings"] = list(proposal_warnings)
             return value
 
         if _db is not None:
@@ -1070,6 +1106,8 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
         knowledge_refs: list[str] | None = None,
         *, asserted_at: dict | None = None, display: dict | None = None,
         draft_id: str | None = None, report_item_id: str | None = None,
+        is_deliverable: bool = False, export_to: str | None = None,
+        export_root: Path | None = None,
     ) -> dict:
         if status not in {"partial", "complete"}:
             raise ValidationError("publication status must be partial or complete")
@@ -1124,6 +1162,12 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
         }
         if draft_id is not None:
             payload.update(draft_id=draft_id, report_item_id=report_item_id)
+        if is_deliverable:
+            payload["is_deliverable"] = True
+        if export_to is not None:
+            if not isinstance(export_to, str) or not export_to.strip():
+                raise ValidationError("export_to must be a relative workspace path")
+            payload["export_to"] = export_to.strip()
 
         def check_draft(db):
             from .exploration_store import _main
@@ -1246,6 +1290,57 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
                 value["display_warnings"] = list(display_warnings)
             if draft:
                 value.update(draft_id=draft_id, appendix_ref=f'pub/{publication_id}#evidence-appendix')
+            if is_deliverable or export_to is not None:
+                from .publication_display import DISPLAY_KIND
+                file_candidates = [
+                    it for it in normalized
+                    if it.get("kind") != DISPLAY_KIND and it.get("object_kind") == "file" and it.get("object_version")
+                ]
+                display_primary_id = None
+                for it in normalized:
+                    if it.get("kind") == DISPLAY_KIND and isinstance(it.get("content"), dict):
+                        pid_val = it["content"].get("primary_item_id")
+                        if isinstance(pid_val, str) and pid_val.strip():
+                            display_primary_id = pid_val.strip()
+                            break
+                chosen = None
+                if report_item_id:
+                    chosen = next((it for it in file_candidates if it["item_id"] == report_item_id), None)
+                if chosen is None and display_primary_id:
+                    chosen = next((it for it in file_candidates if it["item_id"] == display_primary_id), None)
+                if chosen is None and len(file_candidates) == 1:
+                    chosen = file_candidates[0]
+                if chosen is None:
+                    if not file_candidates:
+                        if export_to is not None:
+                            raise ValidationError("export_to requires at least one frozen file item in this publication")
+                    else:
+                        avail = [it["item_id"] for it in file_candidates]
+                        raise ValidationError(
+                            f"Ambiguous multi-file publication for export/deliverable (available: {avail}); "
+                            "specify display.primary_item_id or report_item_id"
+                        )
+                else:
+                    chosen_ref = f"pub/{publication_id}#{chosen['item_id']}"
+                    if export_to is not None:
+                        from . import artifact_ops
+                        from .artifacts import ArtifactError
+                        _, _, dst = artifact_ops._validate_target_path(export_root or self.root, export_to.strip())
+                        if dst.exists() and dst.is_dir():
+                            raise ArtifactError(f"Target path is a directory: {export_to.strip()}")
+                        artifact_ops._read_frozen_file(db, self.root, chosen_ref)
+                        pending_export["ref"] = chosen_ref
+                        pending_export["target"] = export_to.strip()
+                    if is_deliverable:
+                        proj_row = db.execute("SELECT config FROM project LIMIT 1").fetchone()
+                        gen_row = db.execute("SELECT generation FROM workflow_project WHERE id=1").fetchone()
+                        cur_gen = gen_row["generation"] if gen_row else 0
+                        if proj_row is not None:
+                            cfg = json.loads(proj_row["config"])
+                            cfg["current_deliverable_ref"] = chosen_ref
+                            cfg["current_deliverable_generation"] = cur_gen
+                            db.execute("UPDATE project SET config=?", (_json(cfg),))
+                        value["deliverable_ref"] = chosen_ref
             if status == "complete":
                 # R25: checked and stored inside the publishing transaction, so
                 # the receipt names the exact ledger position it was taken at.
@@ -1280,7 +1375,14 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
             self.queue_review_in_tx(db, "publication", f"pub/{publication_id}", attempt["node_id"])
             return value
 
-        return self._mutate("publish", payload, request_id, work)
+        pending_export: dict[str, str] = {}
+        result = self._mutate("publish", payload, request_id, work)
+        if pending_export:
+            from . import artifact_ops
+            result = artifact_ops.run_post_commit_export(
+                self, request_id, export_root or self.root, pending_export["ref"], pending_export["target"], result
+            )
+        return result
 
     def relate(
         self, source_ref: str, target_ref: str, label: str, note: str, request_id: str,

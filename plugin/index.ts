@@ -17,7 +17,7 @@ import { StorageClient } from "./src/storage"
 import { Research, findProjectRoot, guidanceNote, type CommandResult } from "./src/research"
 import { Engine, type ModelRef, type SessionHost, type ConclusionInput } from "./src/engine"
 import { BLIND_SYSTEM, Specialists, SPECIALIST_STALL_MS, SPECIALIST_TIMEOUT_MS, STOP_GRACE_MS, SUMMARY_GRACE_MS, specialistGraceForTest, specialistProgressEvent, type SpecialistTask } from "./src/specialists"
-import { TOOLS, keepsTool, type ToolDefinition } from "./src/tools"
+import { TOOLS, keepsTool, narrowModeTools, type ToolDefinition } from "./src/tools"
 import { COORDINATOR_NATIVE_READS, controlInstructions } from "./src/coordinator-boundary"
 import { STALE_CONTEXT_MARKER, markHistoryCacheBoundary, researchStateMessage, splitResearchContext } from "./src/context-placement"
 import { parameters, validateArgs } from "./src/schema"
@@ -769,6 +769,9 @@ export default Plugin.define({
         case "exploration_decide":
           return engine.explorationDecide(sessionID, args, operationID)
         case "delegate":
+          if (Array.isArray(args.tasks)) {
+            return specialists.delegateBatch(sessionID, args.tasks as SpecialistTask[], call.signal, operationID)
+          }
           return specialists.delegate(sessionID, args as unknown as SpecialistTask, call.signal, operationID)
         case "delegate_batch":
           return specialists.delegateBatch(sessionID, args.tasks as SpecialistTask[], call.signal, operationID)
@@ -890,12 +893,15 @@ export default Plugin.define({
         let markerUsed: typeof candidate
         let markerCleared = false
         let needsResearchTools = role === 'node_core'
+        let explorationActive = false
+        let evidenceContract = false
         if (role === "main") {
           const state = await research.call<any>("status", request.sessionID)
           const run = state.workflow?.run?.state
           const pause = state.workflow?.session?.pause_reason
           needsResearchTools = ['running', 'manual'].includes(run) && !pause
           const explorationPolicy = state.project?.config?.exploration_policy
+          explorationActive = explorationPolicy === 'exploration-v1' || Boolean(state.exploration_closing_allowed)
           const explorationMode = state.project?.config?.exploration_mode
             ?? (explorationPolicy === 'exploration-v1' ? 'on' : 'off')
           if (explorationMode === 'off') delete request.tools.research_exploration
@@ -922,16 +928,19 @@ export default Plugin.define({
               request.tools.research_decide.description='Exploration is off. Consider existing results and close or defer routes; do not create new work.'
             }
           }
-          const evidenceContract = state.project?.config?.conclusion_contract === 'evidence-v1'
+          evidenceContract = state.project?.config?.conclusion_contract === 'evidence-v1'
           if (!evidenceContract) delete request.tools.research_prepare_conclusion
           const conclude = request.tools.research_conclude
           if (conclude) {
             const spec = TOOLS.find(tool => tool.name === 'research_conclude')!.parameters
             const keys = evidenceContract ? ['summary', 'final_ref', 'draft_id'] : ['summary', 'final_ref', 'outcome', 'gaps', 'review']
-            conclude.input = parameters(Object.fromEntries(keys.map(key => [key, {...spec[key], required:true}]))) as typeof conclude.input
+            conclude.input = parameters({
+              ...Object.fromEntries(keys.map(key => [key, {...spec[key], required:true}])),
+              export_to: { ...spec.export_to, required: false },
+            }) as typeof conclude.input
             conclude.description = evidenceContract
-              ? 'Conclude using the prepared draft and its published final report after the complete draft was delivered in this model request.'
-              : 'Conclude with a complete final report, the outcome, remaining gaps and an explicitly declared review.'
+              ? 'Conclude using the prepared draft and its published final report after the complete draft was delivered in this model request. Optional export_to atomically copies final_ref with SHA-256 verification.'
+              : 'Conclude with a complete final report, the outcome, remaining gaps and an explicitly declared review. Optional export_to atomically copies final_ref (e.g. answer.md) with SHA-256 verification.'
           }
           if (controlInstructions(run, pause)) {
             if (run === 'running' && pause === 'awaiting_user') {
@@ -963,7 +972,17 @@ export default Plugin.define({
             }
           }
           if (pause === 'wait' && !finishing) delete request.tools.research_exploration
+        } else if (role === 'node_core') {
+          const state = await research.call<any>('status', request.sessionID)
+          const explorationPolicy = state.project?.config?.exploration_policy
+          explorationActive = explorationPolicy === 'exploration-v1' || Boolean(state.exploration_closing_allowed)
+          evidenceContract = state.project?.config?.conclusion_contract === 'evidence-v1'
         }
+        narrowModeTools(request.tools as Record<string, { description: string; input: unknown }>, {
+          role,
+          explorationActive,
+          evidenceContract,
+        })
         if (role === 'node_core') {
           if (!await engine.nodeTurnAllowed(request.sessionID)) {
             needsResearchTools = false

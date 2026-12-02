@@ -1107,7 +1107,20 @@ class NativeService:
                         context_lines=int(request.get("context_lines", 2)),
                     )
             elif method == "query":
-                if request.get('collection') == 'exploration_budget':
+                req_collection = request.get('collection')
+                if req_collection == 'reviews':
+                    req_collection = 'review_obligations'
+                req_ref = (
+                    frozen_refs.canonicalize_ref(request['ref'])
+                    if isinstance(request.get('ref'), str)
+                    else request.get('ref')
+                )
+                req_mref = (
+                    frozen_refs.canonicalize_ref(request['material_ref'], for_material=True)
+                    if isinstance(request.get('material_ref'), str)
+                    else request.get('material_ref')
+                )
+                if req_collection == 'exploration_budget':
                     budget = store.runtime_budget_status(host_id, session_id)['exploration']
                     items = ([{'kind':'allocation', **item} for item in budget.get('allocations', [])]
                              + [{'kind':'resource_lease', **item} for item in budget.get('resource_leases', [])])
@@ -1126,30 +1139,48 @@ class NativeService:
                     end = min(len(items), offset + limit)
                     value = {'summary':summary, 'items':items[offset:end], 'total':len(items),
                         'cursor': {'digest':digest, 'project_root':str(root), 'offset':end} if end < len(items) else None}
-                elif request.get('collection') == 'evidence':
-                    value = self.evidence.page(store, host=host_id, session=session_id, **{key: request[key] for key in
-                        ('refs', 'include_materials', 'draft_id', 'snapshot_id', 'cursor', 'material_ref', 'limit', 'scope_id') if key in request})
-                elif request.get('collection') in {'exploration_scopes', 'exploration_routes', 'exploration_decisions', 'exploration_results', 'exploration_intents', 'exploration_inbox'}:
-                    value = store.exploration_page(request['collection'], **{key: request[key] for key in
+                elif req_collection == 'evidence':
+                    cursor_obj = request.get('cursor') if isinstance(request.get('cursor'), dict) else None
+                    spec_mref = req_mref
+                    if not spec_mref and cursor_obj and isinstance(cursor_obj.get('material_ref'), str):
+                        spec_mref = frozen_refs.canonicalize_ref(cursor_obj['material_ref'], for_material=True)
+                    if isinstance(spec_mref, str) and spec_mref.startswith('spec/'):
+                        self._authorize_specialist_report(
+                            store,
+                            spec_mref,
+                            session_id=session_id,
+                            role=role,
+                            specialist_row=specialist_row,
+                        )
+                    ev_kwargs = {
+                        key: request[key]
+                        for key in ('refs', 'include_materials', 'draft_id', 'snapshot_id', 'cursor', 'limit', 'offset', 'scope_id')
+                        if key in request
+                    }
+                    if req_mref is not None:
+                        ev_kwargs['material_ref'] = req_mref
+                    value = self.evidence.page(store, host=host_id, session=session_id, **ev_kwargs)
+                elif req_collection in {'exploration_scopes', 'exploration_routes', 'exploration_decisions', 'exploration_results', 'exploration_intents', 'exploration_inbox'}:
+                    value = store.exploration_page(req_collection, **{key: request[key] for key in
                         ('cursor', 'limit', 'ref', 'scope_id') if key in request})
-                elif isinstance(request.get('ref'), str) and request['ref'].startswith('explore/scope/'):
-                    value = store.exploration_page('exploration_scopes', ref=request['ref'])
-                elif isinstance(request.get('ref'), str) and request['ref'].startswith('explore/route/'):
-                    value = store.exploration_page('exploration_routes', ref=request['ref'])
-                elif isinstance(request.get('ref'), str) and request['ref'].startswith('explore/decision/'):
-                    value = store.exploration_page('exploration_decisions', ref=request['ref'])
-                elif request.get('collection')=='adoptions':
+                elif isinstance(req_ref, str) and req_ref.startswith('explore/scope/'):
+                    value = store.exploration_page('exploration_scopes', ref=req_ref)
+                elif isinstance(req_ref, str) and req_ref.startswith('explore/route/'):
+                    value = store.exploration_page('exploration_routes', ref=req_ref)
+                elif isinstance(req_ref, str) and req_ref.startswith('explore/decision/'):
+                    value = store.exploration_page('exploration_decisions', ref=req_ref)
+                elif req_collection=='adoptions':
                     value = store.adoptions(**{key:request[key] for key in ('cursor','limit','node_id') if key in request})
-                elif request.get('collection') in {'review_candidates','review_obligations','review_events'}:
-                    value = store.review_page(request['collection'], **{key:request[key] for key in
+                elif req_collection in {'review_candidates','review_obligations','review_events'}:
+                    value = store.review_page(req_collection, **{key:request[key] for key in
                         ('cursor','limit','node_id','trigger_kind','generation','scope_owner','state','target_ref','change_id','obligation_id') if key in request})
-                elif request.get('collection') == 'checkpoint':
+                elif req_collection == 'checkpoint':
                     value = store.checkpoint_read(host_id, session_id)
-                elif isinstance(request.get("ref"), str) and request["ref"].startswith("spec/"):
+                elif isinstance(req_ref, str) and req_ref.startswith("spec/"):
                     value = self._read_specialist_report(
                         store,
                         root,
-                        request["ref"],
+                        req_ref,
                         session_id=session_id,
                         role=role,
                         specialist_row=specialist_row,
@@ -1157,21 +1188,21 @@ class NativeService:
                         limit=request.get("limit", 8192),
                         expected_digest=request.get("expected_digest"),
                     )
-                elif request.get("ref") and request.get("offset") is not None:
+                elif req_ref and request.get("offset") is not None:
                     value = store.reference_chunk(
-                        request["ref"],
+                        req_ref,
                         offset=request.get("offset", 0),
                         limit=request.get("limit", 8192), expected_digest=request.get("expected_digest"),
                     )
-                elif request.get("ref"):
-                    value = store.reference_query(request["ref"])
-                elif request.get("collection") in {"critical_now", "findings", "completed_findings"}:
-                    value = store.context_page(request["collection"], **{
+                elif req_ref:
+                    value = store.reference_query(req_ref)
+                elif req_collection in {"critical_now", "findings", "completed_findings"}:
+                    value = store.context_page(req_collection, **{
                         key: request[key] for key in ("cursor", "limit", "node_id", "kind", "query", "decision_refs", "final_ref") if key in request})
-                elif request.get("collection") == "hints":
+                elif req_collection == "hints":
                     value = store.hints_query(limit=request.get("limit", 8), offset=request.get("offset"),
                                               node_id=request.get("node_id"), klass=request.get("kind"), cursor=request.get("cursor"))
-                elif request.get("collection") == "review_todos":
+                elif req_collection == "review_todos":
                     value = store.history_page("review_todos", **{
                         key: request[key] for key in ("after", "upper_id", "limit", "node_id", "state", "trigger_kind", "project_id", "order", "cursor") if key in request})
                 elif any(
@@ -1188,19 +1219,19 @@ class NativeService:
                         after=request.get("after", 0),
                         limit=request.get("limit", 50),
                     )
-                elif request.get("collection"):
-                    if request["collection"] == "usage":
+                elif req_collection:
+                    if req_collection == "usage":
                         value = store.usage_page(
                             after=request.get("after", 0),
                             upper_id=request.get("upper_id"),
                             limit=request.get("limit", 50),
                         )
-                    elif request["collection"] == "changes":
+                    elif req_collection == "changes":
                         value = store.changes_page(
                             after=request.get("after", 0), limit=request.get("limit", 50)
                         )
                     else:
-                        value = store.history_page(request["collection"], **{
+                        value = store.history_page(req_collection, **{
                             key: request[key] for key in ("after", "upper_id", "limit", "project_id", "order", "cursor") if key in request})
                 else:
                     value = store.control_state(host_id, session_id)
@@ -1481,7 +1512,7 @@ class NativeService:
             elif method == "memory_write":
                 action = request.get("action")
                 contract = request.get('contract_version','legacy')
-                if contract not in {'legacy','r2-v1'} or '_contract_version' in request.get('fields',{}):
+                if contract not in {'legacy','r2-v1','r2-v2'} or '_contract_version' in request.get('fields',{}):
                     raise ValidationError('Unsupported memory write contract')
                 fields = {
                     **request.get("fields", {}),
@@ -1490,7 +1521,7 @@ class NativeService:
                     }),
                 }
                 store._reject_asserted_at(fields)
-                if contract == 'r2-v1':
+                if contract in {'r2-v1', 'r2-v2'}:
                     fields['_contract_version'] = contract
                 if action == "record":
                     value = store.record_knowledge(
@@ -1535,6 +1566,11 @@ class NativeService:
                 if fields.get("node_id") not in {None, node_id}:
                     raise ValueError("Specialist node_id must match the caller's node")
                 fields["node_id"] = node_id
+                if fields.get("inputs") and isinstance(fields["inputs"], list):
+                    fields["inputs"] = [
+                        frozen_refs.canonicalize_ref(r) if isinstance(r, str) else r
+                        for r in fields["inputs"]
+                    ]
                 if fields.get("context_mode", "research") == "blind":
                     if not fields.get("inputs"):
                         raise ValueError("Blind review requires frozen file publication-item inputs")
@@ -1662,6 +1698,7 @@ class NativeService:
                     request.get("root_reason"),
                     request.get("predecessors"),
                     enforce_protocol=bool(request.get("model_call")),
+                    infer_defaults=(request.get("contract_version") == "r2-v2"),
                     asserted_at=self._asserted_at(store, request, host_id, session_id),
                     control_actor=(host_id, session_id) if request.get('model_call') else None,
                 )
@@ -1698,11 +1735,12 @@ class NativeService:
                 )
             elif method == "publish":
                 operation_id = self._operation(request)
+                publish_cwd = Path(role["cwd"]) if role and role["cwd"] else root
                 items = self._publish_items(
                     root,
                     operation_id,
                     request.get("items", []),
-                    Path(role["cwd"]) if role and role["cwd"] else root,
+                    publish_cwd,
                 )
                 value = store.publish_metadata(
                     host_id,
@@ -1716,9 +1754,12 @@ class NativeService:
                     asserted_at=self._asserted_at(store, request, host_id, session_id),
                     display=request.get("display"),
                     draft_id=request.get('draft_id'), report_item_id=request.get('report_item_id'),
+                    is_deliverable=bool(request.get("is_deliverable")),
+                    export_to=request.get("export_to"),
+                    export_root=publish_cwd,
                 )
             elif method == "relate":
-                if request.get('contract_version') == 'r2-v1':
+                if request.get('contract_version') in {'r2-v1', 'r2-v2'}:
                     fields = {key:request[key] for key in ('source_ref','target_ref','label','note','input_refs','revision',
                         'obligation_id','change_id','result','complete','evidence_refs','contract_version',
                         'review_type','specialist_task_id','limitations') if key in request}
@@ -1894,18 +1935,14 @@ class NativeService:
                 'replayed': store.last_replayed if store else None,
                 **({'invocation_context':invocation} if invocation else {})}
 
-    def _read_specialist_report(
+    def _authorize_specialist_report(
         self,
         store,
-        root: Path,
         ref: str,
         *,
         session_id: str,
         role: dict | None,
         specialist_row,
-        offset=0,
-        limit=8192,
-        expected_digest=None,
     ) -> dict:
         if specialist_row is not None or (role and role.get("role") == "specialist"):
             raise ValueError("Specialists may not read archived specialist reports")
@@ -1927,6 +1964,30 @@ class NativeService:
                 raise ValueError(
                     "Only the delegating parent session or project main may read this specialist report"
                 )
+            return dict(task)
+
+    def _read_specialist_report(
+        self,
+        store,
+        root: Path,
+        ref: str,
+        *,
+        session_id: str,
+        role: dict | None,
+        specialist_row,
+        offset=0,
+        limit=8192,
+        expected_digest=None,
+    ) -> dict:
+        task = self._authorize_specialist_report(
+            store,
+            ref,
+            session_id=session_id,
+            role=role,
+            specialist_row=specialist_row,
+        )
+        task_id = task["task_id"]
+        with store._read() as db:
             resolution, source = frozen_refs.open(db, root, ref)
         if resolution["outcome"] == "not_found":
             raise NotFoundError(resolution["message"])

@@ -659,7 +659,12 @@ class MemoryStore:
                 # here would silently drop a declaration the caller believed
                 # they had made (A0_SCHEMA.md §7.1).
                 raise ValidationError(f"{parameter} applies to revise, not record")
-        relations = _epistemic().normalise_relations(fields.get("relations"))
+        raw_relations = fields.get("relations")
+        is_v2 = fields.get("_contract_version") == "r2-v2"
+        if is_v2:
+            evidence = [frozen_refs.canonicalize_ref(x) if isinstance(x, str) else x for x in evidence]
+            dependencies = [frozen_refs.canonicalize_ref(x) if isinstance(x, str) else x for x in dependencies]
+        relations = [] if is_v2 else _epistemic().normalise_relations(raw_relations)
         for target in _epistemic().grounded_targets(relations):
             if target not in dependencies:
                 dependencies.append(target)
@@ -669,6 +674,13 @@ class MemoryStore:
             raise ValidationError("dependencies must be strings")
         if kind in {"observation", "claim", "lesson"} and not evidence:
             raise ValidationError(f"{kind} requires at least one evidence reference")
+        motivated_by = _json_value(fields.get("motivated_by"), "motivated_by", [])
+        if is_v2 and isinstance(motivated_by, list):
+            motivated_by = [frozen_refs.canonicalize_ref(x) if isinstance(x, str) else x for x in motivated_by]
+        record_warnings: list[str] = []
+        node_id_val = fields.get("node_id")
+        if is_v2 and isinstance(node_id_val, str):
+            node_id_val = frozen_refs.canonicalize_ref(node_id_val)
         payload = {
             "kind": kind,
             "statement": statement,
@@ -678,11 +690,11 @@ class MemoryStore:
             "evidence_refs": evidence,
             "source_identity": _json_value(fields.get("source_identity"), "source_identity", {}),
             "dependencies": dependencies,
-            "motivated_by": _json_value(fields.get("motivated_by"), "motivated_by", []),
-            "relations": relations,
+            "motivated_by": motivated_by,
+            "relations": raw_relations if is_v2 else relations,
             "supersedes": [],
             "author": _require_text(fields.get("author", "research-agent"), "author"),
-            "node_id": fields.get("node_id"),
+            "node_id": node_id_val,
             "source_sequence": fields.get("source_sequence"),
         }
         if "checks" in fields:
@@ -693,16 +705,51 @@ class MemoryStore:
             visibility = fields.get("visibility", "node")
             if visibility not in {"node", "project"}:
                 raise ValidationError("visibility must be node or project")
-            if visibility == "project" and fields.get("node_id") is not None:
-                raise ValidationError("project visibility cannot also specify node_id")
+            if visibility == "project" and node_id_val is not None:
+                if is_v2:
+                    payload["node_id"] = None
+                    record_warnings.append("visibility_normalized: ignored node_id because visibility='project'")
+                else:
+                    raise ValidationError("project visibility cannot also specify node_id")
             # Keep old request fingerprints valid: a pre-upgrade global record
             # replays its original receipt rather than changing placement.
             if "visibility" in fields:
                 payload["visibility"] = visibility
 
+        def _resolve_bare_kref(db: sqlite3.Connection, ref: str) -> str:
+            canon = frozen_refs.canonicalize_ref(ref)
+            if isinstance(canon, str) and canon.startswith("knowledge/") and "@" not in canon:
+                kid_bare = canon[len("knowledge/"):]
+                if re.fullmatch(r"K-\d+", kid_bare):
+                    latest = self._latest_revision(db, kid_bare)
+                    return f"knowledge/{kid_bare}@{latest['revision']}"
+            return canon
+
         def work(db: sqlite3.Connection) -> dict:
             effective = dict(payload)
-            if execution_identity is not None and visibility == "node" and not payload["node_id"]:
+            if is_v2:
+                effective["evidence_refs"] = [_resolve_bare_kref(db, r) for r in effective["evidence_refs"]]
+                effective["dependencies"] = [_resolve_bare_kref(db, r) for r in effective["dependencies"]]
+                effective["motivated_by"] = [
+                    _resolve_bare_kref(db, r) if isinstance(r, str) else r
+                    for r in effective["motivated_by"]
+                ]
+                rel_input = effective["relations"]
+                if isinstance(rel_input, list):
+                    rel_input = [
+                        {**item, "target": _resolve_bare_kref(db, item["target"])}
+                        if isinstance(item, dict) and isinstance(item.get("target"), str)
+                        else item
+                        for item in rel_input
+                    ]
+                norm_rels = _epistemic().normalise_relations(rel_input)
+                effective["relations"] = norm_rels
+                deps = list(effective["dependencies"])
+                for target in _epistemic().grounded_targets(norm_rels):
+                    if target not in deps:
+                        deps.append(target)
+                effective["dependencies"] = deps
+            if execution_identity is not None and visibility == "node" and not effective["node_id"]:
                 association = self._association(db, *execution_identity)
                 attempt = db.execute(
                     "SELECT node_id FROM attempts WHERE association_id=? AND ended_at IS NULL",
@@ -713,7 +760,10 @@ class MemoryStore:
                         "No current node; specify node_id or visibility='project'"
                     )
                 effective["node_id"] = attempt["node_id"]
-            return self._record_knowledge_in_tx(db, effective, asserted_at=asserted_at)
+            res = self._record_knowledge_in_tx(db, effective, asserted_at=asserted_at)
+            if record_warnings:
+                res["warnings"] = list(record_warnings)
+            return res
 
         if '_contract_version' in fields:
             payload['contract_version'] = fields['_contract_version']
@@ -777,23 +827,44 @@ class MemoryStore:
     def revise_knowledge(self, fields: dict, request_id: str, *, asserted_at: dict | None = None) -> dict:
         self._reject_asserted_at(fields)
         asserted_at = asserted_at or self._offline_asserted_at(request_id)
-        ref = _require_text(fields.get("ref"), "ref")
-        kid, referenced_revision = parse_knowledge_ref(ref)
+        is_v2 = fields.get("_contract_version") == "r2-v2"
+        allow_bare_ref = bool(is_v2 and fields.get("_allow_bare_ref"))
+        raw_ref = _require_text(fields.get("ref"), "ref")
+        ref = frozen_refs.canonicalize_ref(raw_ref) if is_v2 else raw_ref
+        bare_rev_ref = allow_bare_ref and isinstance(ref, str) and ref.startswith("knowledge/") and "@" not in ref
+        if bare_rev_ref:
+            kid = ref[len("knowledge/"):]
+            if not re.fullmatch(r"K-\d+", kid):
+                parse_knowledge_ref(ref)
+            referenced_revision = None
+        else:
+            kid, referenced_revision = parse_knowledge_ref(ref)
         if 'preset' in fields and 'expected_revision' in fields and type(fields['expected_revision']) is not int:
             raise ValidationError('preset expected_revision must be an integer')
-        expected = int(fields.get("expected_revision", referenced_revision))
-        changes = fields.get("changes")
+        expected = int(fields["expected_revision"]) if "expected_revision" in fields else referenced_revision
+        raw_changes = _json_value(fields.get("changes"), "changes", {})
+        raw_relations = fields.get("relations")
+        if is_v2 and isinstance(raw_changes, dict) and "relations" in raw_changes:
+            raw_changes = dict(raw_changes)
+            lifted = raw_changes.pop("relations")
+            if lifted:
+                if raw_relations is None:
+                    raw_relations = lifted
+                elif isinstance(raw_relations, list) and isinstance(lifted, list):
+                    raw_relations = [*raw_relations, *lifted]
         payload = {
             "ref": ref,
             "expected_revision": expected,
-            "changes": _json_value(changes, "changes", {}),
+            "changes": raw_changes,
             "reason": _require_text(fields.get("reason"), "reason"),
             "source_identity": _json_value(fields.get("source_identity"), "source_identity", {}),
-            "relations": _epistemic().normalise_relations(fields.get("relations")),
+            "relations": raw_relations if is_v2 else _epistemic().normalise_relations(raw_relations),
             "affected_scope_mode": fields.get("affected_scope_mode"),
             "affected_scope": _json_value(fields.get("affected_scope"), "affected_scope", []),
             "change_kind": fields.get("change_kind"),
         }
+        if "invalidates" in fields and fields["invalidates"] is not None:
+            payload["invalidates"] = _json_value(fields["invalidates"], "invalidates", [])
 
         if "execution_refs" in fields:
             payload["execution_refs"] = fields["execution_refs"]
@@ -807,15 +878,26 @@ class MemoryStore:
         if '_append_motivation' in fields:
             payload['append_motivation'] = fields['_append_motivation']
 
+        def _resolve_bare_kref(db: sqlite3.Connection, value: str) -> str:
+            canon = frozen_refs.canonicalize_ref(value)
+            if isinstance(canon, str) and canon.startswith("knowledge/") and "@" not in canon:
+                kid_bare = canon[len("knowledge/"):]
+                if re.fullmatch(r"K-\d+", kid_bare):
+                    latest = self._latest_revision(db, kid_bare)
+                    return f"knowledge/{kid_bare}@{latest['revision']}"
+            return canon
+
         def work(db: sqlite3.Connection) -> dict:
             current = self._decode_knowledge(self._latest_revision(db, kid))
-            if current["revision"] != expected:
+            eff_expected = current["revision"] if expected is None else expected
+            if current["revision"] != eff_expected:
                 raise ConflictError(
-                    f"knowledge revision conflict: expected {expected}, current {current['revision']}"
+                    f"knowledge revision conflict: expected {eff_expected}, current {current['revision']}"
                 )
-            changes = payload["changes"]
+            changes = dict(payload["changes"]) if isinstance(payload["changes"], dict) else payload["changes"]
             if 'append_motivation' in payload:
-                changes = {**changes,'motivated_by':sorted(set([*current['motivated_by'],payload['append_motivation']]))}
+                app_mot = _resolve_bare_kref(db, payload['append_motivation']) if is_v2 else payload['append_motivation']
+                changes = {**changes, 'motivated_by': sorted(set([*current['motivated_by'], app_mot]))}
             allowed = {
                 "statement",
                 "scope",
@@ -829,18 +911,31 @@ class MemoryStore:
             }
             if not isinstance(changes, dict) or set(changes) - allowed:
                 raise ValidationError("Unsupported knowledge revision fields")
-            change_fields = payload
-            if 'preset' in payload:
-                if expected != referenced_revision:
-                    raise ValidationError('preset expected_revision must match the fixed ref')
-                change_fields = revision_presets.expand(payload, current)
+            if is_v2:
+                for ref_list_key in ("evidence_refs", "dependencies", "motivated_by"):
+                    if ref_list_key in changes and isinstance(changes[ref_list_key], list):
+                        changes[ref_list_key] = [
+                            _resolve_bare_kref(db, r) if isinstance(r, str) else r
+                            for r in changes[ref_list_key]
+                        ]
+                rel_input = payload["relations"]
+                if isinstance(rel_input, list):
+                    rel_input = [
+                        {**item, "target": _resolve_bare_kref(db, item["target"])}
+                        if isinstance(item, dict) and isinstance(item.get("target"), str)
+                        else item
+                        for item in rel_input
+                    ]
+                norm_relations = _epistemic().normalise_relations(rel_input)
+            else:
+                norm_relations = payload["relations"]
             value = {**current, **changes}
             if value["status"] not in STATUSES:
                 raise ValidationError("Invalid knowledge status")
             value["statement"] = _require_text(value["statement"], "statement")
             for key in ("scope", "conditions"):
                 value[key] = _json_value(value[key], key, {})
-            for target in _epistemic().grounded_targets(payload["relations"]):
+            for target in _epistemic().grounded_targets(norm_relations):
                 listed = value.get("dependencies") or []
                 if not isinstance(listed, list):
                     listed = []
@@ -855,7 +950,86 @@ class MemoryStore:
                 self._validate_evidence(db, [ref for ref in value[key] if ref not in current[key]])
             value["checks"] = field_checks.declare(db, self.root, value["kind"], value["checks"],
                                                   current=current["checks"])
-            preserve = revision_presets.sources(payload, current, value)
+            auto_inferred = False
+            if 'preset' in payload:
+                if referenced_revision is not None and eff_expected != referenced_revision:
+                    raise ValidationError('preset expected_revision must match the fixed ref')
+                change_fields = revision_presets.expand(payload, current)
+                preserve = revision_presets.sources(payload, current, value)
+            elif is_v2:
+                auto_inferred = True
+                raw_inv = payload.get("invalidates")
+                if raw_inv is not None:
+                    if not isinstance(raw_inv, list) or not all(isinstance(x, str) for x in raw_inv):
+                        raise ValidationError("invalidates must be a list of exact version references")
+                    inv_list = [_resolve_bare_kref(db, x) for x in raw_inv]
+                else:
+                    inv_list = None
+                inferred_kind = payload.get("change_kind")
+                inferred_mode = payload.get("affected_scope_mode")
+                inferred_scope = list(payload.get("affected_scope") or [])
+                if inv_list is not None and not inferred_scope:
+                    inferred_scope = list(inv_list)
+                retracts_now = value["status"] == "retracted" and current["status"] != "retracted"
+                if retracts_now:
+                    inferred_kind = inferred_kind or "retract"
+                    inferred_mode = inferred_mode or "versions"
+                    if inferred_mode == "versions" and not inferred_scope:
+                        inferred_scope = [current["ref"]]
+                elif inferred_scope:
+                    inferred_kind = inferred_kind or "correct"
+                    inferred_mode = inferred_mode or "versions"
+                elif inferred_kind in {"retract", "correct", "narrow"}:
+                    inferred_mode = inferred_mode or "versions"
+                    if inferred_mode == "versions" and not inferred_scope:
+                        inferred_scope = [current["ref"]]
+                elif inferred_kind == "reword":
+                    inferred_mode = inferred_mode or "none"
+                    if inferred_mode != "versions":
+                        inferred_scope = []
+                else:
+                    # Pure deterministic diff inference when neither kind nor scope declared.
+                    # Never silently assume a changed natural-language statement is a no-impact reword;
+                    # authors doing pure wording edits declare change_kind='reword' explicitly.
+                    substantive = any(value[k] != current[k] for k in ("evidence_refs", "dependencies", "checks"))
+                    statement_changed = value["statement"] != current["statement"]
+                    narrowed = any(value[k] != current[k] for k in ("scope", "conditions"))
+                    if substantive or statement_changed:
+                        inferred_kind = "correct"
+                        inferred_mode = inferred_mode or "versions"
+                        if inferred_mode == "versions" and not inferred_scope:
+                            inferred_scope = [current["ref"]]
+                    elif narrowed:
+                        inferred_kind = "narrow"
+                        inferred_mode = inferred_mode or "versions"
+                        if inferred_mode == "versions" and not inferred_scope:
+                            inferred_scope = [current["ref"]]
+                    else:
+                        inferred_kind = "reword"
+                        inferred_mode = inferred_mode or "none"
+                        if inferred_mode != "versions":
+                            inferred_scope = []
+                change_fields = {
+                    "change_kind": inferred_kind,
+                    "affected_scope_mode": inferred_mode,
+                    "affected_scope": inferred_scope,
+                }
+                if "preserve_sources" in payload or "no_new_evidence" in payload:
+                    preserve = revision_presets.sources(payload, current, value)
+                else:
+                    sources_unchanged = all(
+                        value[k] == current[k]
+                        for k in ("evidence_refs", "dependencies", "motivated_by", "checks")
+                    )
+                    preserve = (
+                        inferred_kind in {"reword", "narrow"}
+                        and ("execution_refs" not in payload)
+                        and sources_unchanged
+                        and bool(current.get("execution_refs"))
+                    )
+            else:
+                change_fields = payload
+                preserve = revision_presets.sources(payload, current, value)
             execution_refs = current['execution_refs'] if preserve else self._execution_refs(db, payload.get('execution_refs', []))
             revision = current["revision"] + 1
             at = _now()
@@ -888,7 +1062,7 @@ class MemoryStore:
                                   sequence=fresh["source_sequence"], created_at=at)
             self._index_knowledge(db, fresh)
             self.sync_support_edges(db, fresh)
-            self._write_relations_in_tx(db, fresh["ref"], payload["relations"], at, asserted_at)
+            self._write_relations_in_tx(db, fresh["ref"], norm_relations, at, asserted_at)
             mode, resolved_scope, change_kind = _epistemic().validate_change(
                 mode=change_fields["affected_scope_mode"],
                 scope=change_fields["affected_scope"],
@@ -931,7 +1105,7 @@ class MemoryStore:
             self.queue_review_in_tx(db, "knowledge-revision", fresh["ref"], fresh["node_id"])
             fresh = self._decode_knowledge(self._latest_revision(db, kid), db)
             fresh["change"] = change
-            if 'preset' in payload or 'preserve_sources' in payload or 'no_new_evidence' in payload:
+            if auto_inferred or 'preset' in payload or 'preserve_sources' in payload or 'no_new_evidence' in payload:
                 applied = dict(preset=payload.get('preset'), change_kind=change_kind,
                     affected_scope_mode=mode, affected_scope=resolved_scope,
                     sources='preserved' if preserve else 'explicit' if 'execution_refs' in payload else 'omitted',
@@ -1193,7 +1367,11 @@ class MemoryStore:
             expected = payload['expected_revision']
             if expected is not None and (type(expected) is not int or expected < 0):
                 raise ValidationError('checkpoint expected_revision must be a nonnegative integer')
-            base = payload.get('base') or receipt
+            supplied_base = payload.get('base')
+            if payload.get('contract_version') == 'r2-v2' and receipt is not None:
+                if supplied_base is not None and (not isinstance(supplied_base, str) or not supplied_base.startswith('CB-')):
+                    supplied_base = None
+            base = supplied_base or receipt
             if base is not None:
                 if execution_identity is None:
                     raise CheckpointBaseMismatch('Offline checkpoints require explicit expected_revision')
@@ -1203,7 +1381,7 @@ class MemoryStore:
                 expected = observed
             if expected is None:
                 raise CheckpointBaseRequired('Read research_query collection=checkpoint before writing; checkpoint base required')
-            if payload.get('contract_version') == 'r2-v1' and base is None:
+            if payload.get('contract_version') in {'r2-v1', 'r2-v2'} and base is None:
                 raise CheckpointBaseRequired('R2 checkpoint requires the delivered base; read collection=checkpoint')
             if type(expected) is not int or expected < 0:
                 raise ValidationError('checkpoint expected_revision must be a nonnegative integer')

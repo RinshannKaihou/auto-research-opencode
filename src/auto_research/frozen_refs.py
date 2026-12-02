@@ -17,6 +17,42 @@ from .artifacts import ArtifactError, ArtifactStore, _open_source
 from .errors import NotFoundError, ValidationError
 
 
+_BARE_PUB_RE = re.compile(r"^(P-\d+(?:#.*)?)$")
+_SNAPSHOT_ALIAS_RE = re.compile(r"^snapshot[:/](S-\d+(?:#.*)?)$")
+_SPEC_HEX_ALIAS_RE = re.compile(r"^(?:pub/)?(S-[0-9a-f]{20})(?:#(?:report|artifact|path))?$")
+_SPEC_HEX_SUFFIX_RE = re.compile(r"^(?:pub/)?(S-[0-9a-f]{20})#(?:report|artifact|path)$")
+_BARE_KNOWLEDGE_RE = re.compile(r"^(K-\d+(?:@\d+)?)$")
+_NODE_ALIAS_RE = re.compile(r"^node:(X-\d+)$")
+
+
+def canonicalize_ref(ref, *, for_material: bool = False):
+    """Normalize harmless model shorthand aliases to canonical research refs.
+
+    Security boundary: never rewrites `.research/objects/<sha>`, bare 64-hex
+    digests, `obj/<sha>`, `sha256:<sha>`, or arbitrary file paths.
+    """
+    if not isinstance(ref, str):
+        return ref
+    text = ref.strip()
+    if not text:
+        return text
+    if m := _SNAPSHOT_ALIAS_RE.match(text):
+        return m.group(1)
+    if for_material:
+        if m := _SPEC_HEX_ALIAS_RE.match(text):
+            return f"spec/{m.group(1)}"
+    else:
+        if m := _SPEC_HEX_SUFFIX_RE.match(text):
+            return f"spec/{m.group(1)}"
+    if m := _BARE_PUB_RE.match(text):
+        return f"pub/{m.group(1)}"
+    if m := _BARE_KNOWLEDGE_RE.match(text):
+        return f"knowledge/{m.group(1)}"
+    if m := _NODE_ALIAS_RE.match(text):
+        return m.group(1)
+    return text
+
+
 def is_frozen(ref) -> bool:
     """Dispatch only; parsing and validation remain in parse/resolve."""
     return isinstance(ref, str) and ref.startswith(("pub/", "S-", "spec/"))

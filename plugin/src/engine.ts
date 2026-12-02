@@ -55,6 +55,7 @@ export interface ConclusionInput {
   summary: string
   final_ref: string
   draft_id?: string
+  export_to?: string
   outcome: "answered" | "partial" | "unresolved"
   gaps: string[]
   review: { status: "unreviewed" | "partial" | "reviewed"; refs: string[]; limitations: string[] }

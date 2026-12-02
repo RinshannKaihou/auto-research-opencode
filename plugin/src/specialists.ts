@@ -17,14 +17,14 @@ import type { Research } from "./research"
 export interface SpecialistTask {
   label: string
   question: string
-  purpose: string
+  purpose?: string
   inputs?: string[]
   tool_scope?: string[]
   node_id?: string
   context_mode?: "research" | "blind"
-  deliverable: string
-  completion_criteria: string
-  report_requirements: string
+  deliverable?: string
+  completion_criteria?: string
+  report_requirements?: string
 }
 
 const TOOLS_BY_MODE: Record<string, readonly string[]> = {
@@ -112,6 +112,10 @@ export function specialistTools(task: SpecialistTask): readonly string[] {
   if (!task.tool_scope?.length) return allowed
   const outside = task.tool_scope.filter((name) => !allowed.includes(name))
   if (outside.length) {
+    const inside = task.tool_scope.filter((name) => allowed.includes(name))
+    if (task.context_mode === "blind" && inside.length) {
+      return [...new Set(inside)]
+    }
     throw new Error(`tool_scope 只能从这些工具里选：${allowed.join("、")}；不能用 ${outside.join("、")}。`)
   }
   return [...new Set(task.tool_scope)]
@@ -128,6 +132,10 @@ export function permissionsFor(tools: readonly string[]): PermissionRule[] {
   return rules
 }
 
+function isSpecialistRef(ref: string): boolean {
+  return ref.startsWith("spec/") || /^(?:pub\/)?S-[0-9a-f]{12,}(?:#.*)?$/i.test(ref)
+}
+
 /** The task as the ledger stores it and the specialist reads it. */
 export function taskText(task: SpecialistTask): string {
   const inputs = task.inputs ?? []
@@ -137,10 +145,10 @@ export function taskText(task: SpecialistTask): string {
     materials = "无"
   } else if (task.context_mode === "blind") {
     materials = `${inputs.map((_, index) => `input-${index + 1}`).join("、")}（用 research_read_input 按编号分段读取）`
-  } else if (inputs.some((ref) => ref.startsWith("spec/"))) {
+  } else if (inputs.some((ref) => isSpecialistRef(ref))) {
     materials = inputs
       .map((ref, index) =>
-        ref.startsWith("spec/")
+        isSpecialistRef(ref)
           ? `input-${index + 1}（${ref}，用 research_read_input 按编号分段读取）`
           : `${ref}（用 research_query 读取）`,
       )
@@ -148,13 +156,17 @@ export function taskText(task: SpecialistTask): string {
   } else {
     materials = `${inputs.join("、")}（用 research_query 读取）`
   }
+  const purpose = task.purpose?.trim() || "verify"
+  const deliverable = task.deliverable?.trim() || "Concise evidence-backed findings report"
+  const criteria = task.completion_criteria?.trim() || "Directly answer the question with exact citations and note any gaps"
+  const requirements = task.report_requirements?.trim() || "Cite exact file paths or research refs for each finding and state uncertainties"
   return [
     `问题：${task.question}`,
-    `目的：${task.purpose}`,
+    `目的：${purpose}`,
     `材料：${materials}`,
-    `交付物：${task.deliverable}`,
-    `完成标准：${task.completion_criteria}`,
-    `回报要求：${task.report_requirements}`,
+    `交付物：${deliverable}`,
+    `完成标准：${criteria}`,
+    `回报要求：${requirements}`,
     "保留不确定性；证据不足时如实写明未完成。",
   ].join("\n")
 }
@@ -326,7 +338,24 @@ export class Specialists {
     return !this.researchMode.has(sessionID)
   }
 
+  private validateTask(task: SpecialistTask, prefix = ""): SpecialistTask {
+    if (!task || typeof task !== "object" || Array.isArray(task)) {
+      throw new Error(`${prefix}specialist task must be an object`)
+    }
+    if (typeof task.label !== "string" || !task.label.trim()) {
+      throw new Error(`${prefix}label is required`)
+    }
+    if (typeof task.question !== "string" || !task.question.trim()) {
+      throw new Error(`${prefix}question is required`)
+    }
+    if (task.context_mode !== undefined && task.context_mode !== "research" && task.context_mode !== "blind") {
+      throw new Error(`${prefix}context_mode must be research or blind`)
+    }
+    return task
+  }
+
   async delegate(parent: string, task: SpecialistTask, signal: AbortSignal | undefined, operationID: string): Promise<unknown> {
+    this.validateTask(task)
     const root = this.research.requireAssociated(parent)
     const reserved = await this.reserve(parent, task, operationID)
     return this.run(root, parent, task, reserved, signal, operationID)
@@ -342,6 +371,7 @@ export class Specialists {
     if (!tasks.length || tasks.length > this.fanout) {
       throw new Error(`一批专家必须是 1 到 ${this.fanout} 个；没有启动任何专家。`)
     }
+    tasks.forEach((task, index) => this.validateTask(task, `tasks[${index}].`))
     tasks.forEach(specialistTools)
     // Reserve the whole batch before starting anyone, so a refused batch starts nothing.
     const reserved: any[] = []

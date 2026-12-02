@@ -92,6 +92,18 @@ class ConclusionStore:
     def conclude(self, host_id, session_id, fields, request_id, *, enforce_control=False,
                  delivery_receipts=None, plugin_instance_id=None):
         # Preserve the caller payload for idempotent retries; validate inside work.
+        if isinstance(fields, dict):
+            fields = dict(fields)
+            if isinstance(fields.get('final_ref'), str):
+                fields['final_ref'] = frozen_refs.canonicalize_ref(fields['final_ref'])
+            if isinstance(fields.get('review'), dict) and isinstance(fields['review'].get('refs'), list):
+                fields['review'] = {
+                    **fields['review'],
+                    'refs': [
+                        frozen_refs.canonicalize_ref(r) if isinstance(r, str) else r
+                        for r in fields['review']['refs']
+                    ],
+                }
         payload = {'host_id': host_id, 'session_id': session_id, 'fields': fields}
         if delivery_receipts is not None:
             payload.update(delivery_receipts=delivery_receipts, plugin_instance_id=plugin_instance_id)
@@ -144,11 +156,13 @@ class ConclusionStore:
             if not isinstance(fields, dict):
                 raise ValidationError("conclusion fields must be an object")
             evidence = None
+            export_to = fields.get('export_to')
             if evidence_contract:
                 if db.execute("SELECT 1 FROM workflow_intents WHERE kind='exploration_work' AND state IN ('pending','waiting_budget') "
                               "AND json_extract(details,'$.generation')=? LIMIT 1", (run['generation'],)).fetchone():
                     raise ConflictError('Pending exploration work must be explicitly superseded before conclusion')
-                checked = self.evidence_conclusion_in_tx(db, host_id, session_id, fields, delivery_receipts, plugin_instance_id)
+                ev_fields = {k: v for k, v in fields.items() if k != 'export_to'}
+                checked = self.evidence_conclusion_in_tx(db, host_id, session_id, ev_fields, delivery_receipts, plugin_instance_id)
                 summary, final_ref, outcome, gaps, review = (checked[key] for key in ('summary','final_ref','outcome','gaps','review'))
                 evidence = checked['evidence']
             else:
@@ -177,6 +191,47 @@ class ConclusionStore:
                 self._conclusion_reference(db, final_ref, final=True)
                 for ref in review['refs']:
                     self._conclusion_reference(db, ref)
+            export_ref = final_ref
+            parsed_final = frozen_refs.parse(final_ref)
+            if parsed_final.get('form') == 'publication':
+                if evidence_contract and fields.get('draft_id'):
+                    bound = db.execute(
+                        'SELECT report_item_id FROM conclusion_publications WHERE publication_id=? AND draft_id=?',
+                        (parsed_final['publication_id'], fields['draft_id']),
+                    ).fetchone()
+                    if bound:
+                        export_ref = f"pub/{parsed_final['publication_id']}#{bound['report_item_id']}"
+                if frozen_refs.parse(export_ref).get('form') == 'publication':
+                    from .publication_display import DISPLAY_KIND
+                    file_items = list(db.execute(
+                        "SELECT item_id FROM publication_items WHERE publication_id=? AND kind<>? AND object_kind='file' ORDER BY item_id",
+                        (parsed_final['publication_id'], DISPLAY_KIND),
+                    ))
+                    if len(file_items) == 1:
+                        export_ref = f"pub/{parsed_final['publication_id']}#{file_items[0]['item_id']}"
+                    elif export_to is not None:
+                        raise ValidationError(
+                            f"export_to requires a publication item ref (e.g. pub/{parsed_final['publication_id']}#<item_id>) when multiple or zero file items exist"
+                        )
+            if export_to is not None:
+                if not isinstance(export_to, str) or not export_to.strip():
+                    raise ValidationError('export_to must be a relative workspace path')
+                from . import artifact_ops
+                from .artifacts import ArtifactError
+                _, _, dst = artifact_ops._validate_target_path(self.root, export_to.strip())
+                if dst.exists() and dst.is_dir():
+                    raise ArtifactError(f"Target path is a directory: {export_to.strip()}")
+                artifact_ops._read_frozen_file(db, self.root, export_ref)
+                pending_export['ref'] = export_ref
+                pending_export['target'] = export_to.strip()
+            # Record explicit project deliverable in project config for consistent timeout/audit lineage.
+            if frozen_refs.parse(export_ref).get('form') == 'publication_item':
+                proj_row = db.execute('SELECT config FROM project LIMIT 1').fetchone()
+                if proj_row is not None:
+                    cfg = json.loads(proj_row['config'])
+                    cfg['current_deliverable_ref'] = export_ref
+                    cfg['current_deliverable_generation'] = run['generation']
+                    db.execute('UPDATE project SET config=?', (json.dumps(cfg, ensure_ascii=False, sort_keys=True),))
             value = dict(conclusion_id=self._next(db, 'conclusion', 'C'), operation_id=request_id,
                          generation=run['generation'], host_id=host_id, session_id=session_id,
                          summary=summary, final_ref=final_ref, outcome=outcome, gaps=gaps,
@@ -200,4 +255,11 @@ class ConclusionStore:
             self._event(db, 'project.concluded', value)
             return value
 
-        return self._mutate('project.conclude', payload, request_id, work)
+        pending_export: dict[str, str] = {}
+        result = self._mutate('project.conclude', payload, request_id, work)
+        if pending_export:
+            from . import artifact_ops
+            result = artifact_ops.run_post_commit_export(
+                self, request_id, self.root, pending_export['ref'], pending_export['target'], result
+            )
+        return result
