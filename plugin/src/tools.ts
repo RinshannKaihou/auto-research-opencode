@@ -58,7 +58,7 @@ export const TOOLS: ToolDefinition[] = [
     method: "propose",
     writes: true,
     description:
-      "Propose a research node. Omit predecessors for an independent root node; supply predecessors to declare lineage (depends_on schedules and requires input_refs; branches_from/revises are lineage-only). inputs are derived from predecessor input_refs automatically.",
+      "Propose a node (omit predecessors for root; inputs derive from predecessors[*].input_refs).",
     parameters: {
       question: { type: "string", required: true },
       why_now: { type: "string", required: true },
@@ -231,7 +231,7 @@ export const TOOLS: ToolDefinition[] = [
     method: "relate",
     writes: true,
     description:
-      "Record a typed relation between nodes, knowledge, or reviews. For knowledge links (grounded_in/motivated_by/answers/supersedes/complements/challenges), revision metadata is inferred automatically unless overridden. For reviews (defaults when obligation_id+result are given), cite a separate frozen report (pub/P-NNN#item or spec/<task_id>).",
+      "Record a typed relation (nodes, knowledge, or reviews). Knowledge revisions are inferred; reviews default when obligation_id+result are given.",
     parameters: {
       source_ref: { type: "string", required: true },
       target_ref: { type: "string", required: true },
@@ -285,18 +285,20 @@ function narrow(
 }
 const SLIM_STATUS: Spec = { type: 'string', enum: ['proposed', 'working', 'disputed', 'superseded', 'retracted'] }
 const SLIM_EXECUTION_REFS: Spec = { type: 'array', items: { type: 'string' } }
+const SLIM_CHECKS: Spec = { type: 'array', items: { type: 'object', additionalProperties: true, properties: {} } }
 TOOLS.push(
-  narrow('record','Record sourced knowledge. Claims, observations and lessons require evidence_refs. Placement defaults to current node; use visibility="project" for project knowledge.',
-    ['kind','statement','node_id','visibility','scope','conditions','evidence_refs','dependencies','motivated_by','relations','checks'],['kind','statement'],{
+  narrow('record','Record sourced knowledge (claims/observations/lessons need evidence_refs; visibility="project" for project scope).',
+    ['kind','statement','node_id','visibility','scope','conditions','evidence_refs','dependencies','motivated_by','relations'],['kind','statement'],{
+      checks: SLIM_CHECKS,
       status: SLIM_STATUS,
       execution_refs: SLIM_EXECUTION_REFS,
     },'r2-v2'),
-  narrow('revise','Revise a knowledge entry. The host infers change_kind (retract/correct/narrow/reword) and invalidated scope from changes unless specified, and automatically preserves unchanged execution_refs.',
+  narrow('revise','Revise knowledge; host infers change_kind/scope from changes and preserves unchanged execution_refs.',
     ['ref','changes','reason','change_kind','relations'],['ref','changes','reason'],{
-      invalidates:{type:'array',items:{type:'string'},description:'Optional prior knowledge versions invalidated by this revision.'},
+      invalidates:{type:'array',items:{type:'string'},description:'Prior refs invalidated.'},
       execution_refs: SLIM_EXECUTION_REFS,
     },'r2-v2'),
-  narrow('checkpoint','Save current work state. The host automatically attaches the last checkpoint revision you read and only rejects on concurrent conflicts. Optional project decision_refs replace project review scope (requires scope_reason).',
+  narrow('checkpoint','Save work state (host tracks base revision). Optional decision_refs+scope_reason update project review scope.',
     ['state'],['state'],{decision_refs:{type:'array',items:{type:'string'}},scope_reason:{type:'string'}},'r2-v2',
     (args) => {
       if (typeof args.base === 'string' && !args.base.startsWith('CB-')) {
