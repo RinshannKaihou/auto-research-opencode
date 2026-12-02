@@ -11,7 +11,7 @@ import { associatedStatus } from "../src/format"
 import { StorageClient } from "../src/storage"
 import { Research } from "../src/research"
 import { keepsTool } from "../src/tools"
-import { SPECIALIST_STALL_MS, SPECIALIST_TIMEOUT_MS, STOP_GRACE_MS, SUMMARY_GRACE_MS, Specialists, specialistGraceForTest, specialistProgressEvent } from "../src/specialists"
+import { SPECIALIST_STALL_MS, SPECIALIST_TIMEOUT_MS, STOP_GRACE_MS, SUMMARY_GRACE_MS, Specialists, specialistGraceForTest, specialistProgressEvent, taskText } from "../src/specialists"
 import { TOOL_NAMES } from "../src/tools"
 import { forgetControllerForTest } from "../src/controller-lifecycle"
 
@@ -6678,4 +6678,120 @@ test('exploration review regressions: legacy off migration, waiting tool gate, m
   const resumedNoteFailed = await host.command('auto', 'ses_main', { goal: '阈值用 1ms' })
   expect(resumedNoteFailed.message).toContain('没能记入研究记录（ledger unavailable）')
   expect(host.said('ses_main').at(-1)?.text).toContain('阈值用 1ms')
+})
+
+test('PR-1 1.1: registered research_publish accepts missing display.title and malformed display while still rejecting invalid core fields', async () => {
+  const host = await load()
+  await host.command('auto', 'ses_main', { goal: 'Frontend display schema permissiveness' })
+  await host.call('research_propose', 'ses_main', { question: 'Q?', why_now: 'w', plan: 'p', root_reason: 'r' })
+  await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+  const child = host.created[0]!
+  await until(() => host.said(child).length > 0, 'node kickoff')
+  const workspace = /工作目录：(.+?)。/.exec(host.said(child).at(-1).text)![1]!
+  mkdirSync(join(workspace, 'output'), { recursive: true })
+  writeFileSync(join(workspace, 'output', 'report.md'), '# Proof\nExact report body.\n')
+
+  // 1. Missing display.title (90/100 real frontend rejections) succeeds end-to-end through registered plugin tool.
+  const pub1 = await host.call('research_publish', child, {
+    status: 'complete',
+    summary: 'Complete proof summary',
+    items: [{ item_id: 'report', kind: 'report', source_path: 'output/report.md' }],
+    display: { overview: 'ok without title' },
+  })
+  expect(pub1.publication_id).toBeTruthy()
+  expect(pub1.display_warnings.some((w: string) => w.includes('display.title missing'))).toBe(true)
+
+  // 2. Malformed sections / non-string section items also pass plugin validation and get sanitized by Python.
+  const pub2 = await host.call('research_publish', child, {
+    status: 'partial',
+    summary: 'Partial proof summary',
+    items: [{ item_id: 'report', kind: 'report', source_path: 'output/report.md' }],
+    display: { title: 'Only title', sections: [{ items: [123, 'ok'] }, 'not-an-object'] },
+  })
+  expect(pub2.publication_id).toBeTruthy()
+  expect(pub2.display_warnings.length).toBeGreaterThan(0)
+
+  // 3. Core publication contract remains strictly enforced by plugin validateArgs.
+  await expect(
+    host.call('research_publish', child, {
+      summary: 'Missing status must still fail',
+      items: [{ item_id: 'report', kind: 'report', source_path: 'output/report.md' }],
+      display: { overview: 'ok' },
+    }),
+  ).rejects.toThrow(/status is required/)
+  await expect(
+    host.call('research_publish', child, {
+      status: 'complete',
+      summary: 'Missing item_id must still fail',
+      items: [{ kind: 'report', source_path: 'output/report.md' }],
+    }),
+  ).rejects.toThrow(/item_id is required/)
+})
+
+test('PR-1 1.2: research specialist assigned spec/<task_id> gets input-N research_read_input hint and can read it', async () => {
+  const host = await load()
+  await host.command('auto', 'ses_main', { goal: 'Assigned spec report reading' })
+  await host.call('research_propose', 'ses_main', { question: 'Q?', why_now: 'w', plan: 'p', root_reason: 'r' })
+  await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+  const node = host.created[0]!
+  await until(() => host.said(node).length > 0, 'node kickoff')
+
+  // First delegate produces an archived spec/<task_id> report.
+  const firstPending = host.call('research_delegate', node, {
+    label: 'auditor-1',
+    question: 'Audit proof',
+    purpose: 'Produce archived specialist report',
+    deliverable: 'report',
+    completion_criteria: 'done',
+    report_requirements: 'concise',
+  })
+  await until(() => host.created.length >= 2 && host.said(host.created[1]!).length > 0, 'first specialist kicked off')
+  const spec1 = host.created[1]!
+  host.turn.start(spec1)
+  host.reply(spec1, 'Detailed specialist finding: Lemma 2 constant must be >= 4.')
+  host.turn.end(spec1)
+  const spec1Done = await firstPending
+  const specRef = spec1Done.result.report_ref as string
+  expect(specRef).toMatch(/^spec\/S-/)
+
+  // Verify taskText tells non-blind research specialist to read spec/ via input-1 + research_read_input.
+  const prompt = taskText({
+    label: 'followup',
+    question: 'Check finding',
+    purpose: 'Verify assigned spec report',
+    inputs: [specRef],
+    context_mode: 'research',
+    deliverable: 'verification',
+    completion_criteria: 'done',
+    report_requirements: 'concise',
+  })
+  expect(prompt).toContain(`input-1（${specRef}，用 research_read_input 按编号分段读取）`)
+  expect(prompt).not.toContain(`${specRef}（用 research_query 读取）`)
+
+  // Second non-blind specialist explicitly assigned specRef can read via research_read_input(input-1),
+  // while direct research_query(ref=specRef) remains denied.
+  const secondPending = host.call('research_delegate', node, {
+    label: 'auditor-2',
+    question: 'Cross-check auditor-1',
+    purpose: 'Read assigned spec report',
+    inputs: [specRef],
+    context_mode: 'research',
+    deliverable: 'verification',
+    completion_criteria: 'done',
+    report_requirements: 'concise',
+  })
+  await until(() => host.created.length >= 3 && host.said(host.created[2]!).length > 0, 'second specialist kicked off')
+  const spec2 = host.created[2]!
+  const kickText = host.said(spec2).map((m: any) => m.text).join('\n')
+  expect(kickText).toContain('input-1')
+  expect(kickText).toContain('research_read_input')
+
+  host.turn.start(spec2)
+  const readViaInput = await host.call('research_read_input', spec2, { input_id: 'input-1' })
+  expect(JSON.stringify(readViaInput)).toContain('Lemma 2 constant must be >= 4.')
+  await expect(host.call('research_query', spec2, { ref: specRef })).rejects.toThrow(/Specialists may not read/)
+
+  host.reply(spec2, 'Verified auditor-1 finding via input-1.')
+  host.turn.end(spec2)
+  await secondPending
 })

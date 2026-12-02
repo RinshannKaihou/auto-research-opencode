@@ -7,6 +7,7 @@ allowed workspace root, rejecting ``.research`` and ``.git`` paths.
 from __future__ import annotations
 
 import difflib
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -87,6 +88,17 @@ def _read_frozen_file(db, root: str | Path, ref: str) -> tuple[str, bytes]:
     return digest, data
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte in data, looping across legal POSIX short writes."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise ArtifactError("Short write returned zero bytes during export")
+        written += n
+
+
 def export_frozen_file(
     db,
     root: str | Path,
@@ -111,28 +123,74 @@ def export_frozen_file(
 
     fd, temp_name = tempfile.mkstemp(prefix=".ar-export-", dir=destination.parent)
     temp_path = Path(temp_name)
+    replaced_temp = False
     try:
         try:
-            os.write(fd, data)
+            _write_all(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(temp_path, destination)
-    except Exception:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+
+        # Verify staged bytes on disk before touching destination.
+        staged_sha256 = hashlib.sha256(temp_path.read_bytes()).hexdigest()
+        if staged_sha256 != source_sha256:
+            raise ArtifactError(
+                f"Staged export verification failed for {relative.as_posix()}: "
+                f"expected {source_sha256}, got {staged_sha256}"
+            )
+
+        if overwrite:
+            os.replace(temp_path, destination)
+            replaced_temp = True
+        else:
+            try:
+                os.link(temp_path, destination)
+            except FileExistsError as exc:
+                raise ValidationError(f"Target file already exists: {relative.as_posix()}") from exc
+            except OSError as exc:
+                if exc.errno not in (errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS, errno.EPERM):
+                    raise
+                # Fallback for filesystems without hardlink support (e.g. exFAT):
+                # O_CREAT | O_EXCL guarantees atomic non-clobbering creation.
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    dst_fd = os.open(destination, flags, 0o644)
+                except FileExistsError as exist_exc:
+                    raise ValidationError(f"Target file already exists: {relative.as_posix()}") from exist_exc
+                created_dest = True
+                try:
+                    try:
+                        _write_all(dst_fd, data)
+                        os.fsync(dst_fd)
+                    finally:
+                        os.close(dst_fd)
+                except Exception:
+                    if created_dest:
+                        try:
+                            destination.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+    finally:
+        if not replaced_temp:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     verified = hash_workspace_file(boundary, relative)
+    if verified["sha256"] != source_sha256:
+        raise ArtifactError(
+            f"Exported file SHA-256 mismatch for {relative.as_posix()}: "
+            f"expected {source_sha256}, got {verified['sha256']}"
+        )
     return {
         "ref": ref,
         "target_path": relative.as_posix(),
         "source_sha256": source_sha256,
         "target_sha256": verified["sha256"],
         "bytes": len(data),
-        "exact_match": verified["sha256"] == source_sha256,
+        "exact_match": True,
     }
 
 
@@ -159,8 +217,10 @@ def diff_frozen_and_target(
         right_label = rel.as_posix()
         right_sha = hashlib.sha256(right_bytes).hexdigest()
 
-    left_lines = left_bytes.decode("utf-8", errors="replace").splitlines()
-    right_lines = right_bytes.decode("utf-8", errors="replace").splitlines()
+    left_text = left_bytes.decode("utf-8", errors="replace")
+    right_text = right_bytes.decode("utf-8", errors="replace")
+    left_lines = left_text.splitlines()
+    right_lines = right_text.splitlines()
     result: dict[str, Any] = {
         "left": left_ref,
         "right": right_label,
@@ -173,6 +233,7 @@ def diff_frozen_and_target(
         "right_lines": len(right_lines),
         "exact_match": left_sha == right_sha,
         "first_diff_line": None,
+        "first_diff_byte": None,
         "added_lines": 0,
         "removed_lines": 0,
         "hunks_total": 0,
@@ -182,6 +243,12 @@ def diff_frozen_and_target(
     if left_sha == right_sha:
         return result
 
+    first_byte = next(
+        (idx for idx, (lb, rb) in enumerate(zip(left_bytes, right_bytes)) if lb != rb),
+        min(len(left_bytes), len(right_bytes)),
+    )
+    result["first_diff_byte"] = first_byte
+
     first_diff = None
     for idx in range(min(len(left_lines), len(right_lines))):
         if left_lines[idx] != right_lines[idx]:
@@ -189,6 +256,47 @@ def diff_frozen_and_target(
             break
     if first_diff is None and len(left_lines) != len(right_lines):
         first_diff = min(len(left_lines), len(right_lines)) + 1
+
+    if first_diff is None:
+        # Line contents match after splitlines(); difference is in line endings,
+        # trailing newline at EOF, or raw byte encoding.
+        left_keep = left_text.splitlines(keepends=True)
+        right_keep = right_text.splitlines(keepends=True)
+        for idx in range(min(len(left_keep), len(right_keep))):
+            if left_keep[idx] != right_keep[idx]:
+                first_diff = idx + 1
+                break
+        if first_diff is None:
+            first_diff = max(1, min(len(left_lines), len(right_lines)))
+        result["first_diff_line"] = first_diff
+        line_idx = min(first_diff - 1, max(0, len(left_lines) - 1))
+        sample_line = left_lines[line_idx] if left_lines else ""
+        left_end = repr(left_keep[line_idx][len(sample_line):]) if line_idx < len(left_keep) else "''"
+        right_end = repr(right_keep[line_idx][len(sample_line):]) if line_idx < len(right_keep) else "''"
+        eof_note = (
+            "trailing newline at EOF"
+            if first_diff == max(1, len(left_lines)) and left_bytes.rstrip(b"\r\n") == right_bytes.rstrip(b"\r\n")
+            else "line ending / raw byte encoding"
+        )
+        result["added_lines"] = 1
+        result["removed_lines"] = 1
+        result["hunks_total"] = 1
+        summary_lines = [
+            f"--- {left_ref}",
+            f"+++ {right_label}",
+            f"@@ -{first_diff},1 +{first_diff},1 @@",
+            f"-{sample_line}  # line ending {left_end}",
+            f"+{sample_line}  # line ending {right_end}",
+            f"\\ Files differ in {eof_note} at byte offset {first_byte}",
+        ]
+        summary = "\n".join(summary_lines)
+        limit = max(200, int(max_diff_chars))
+        if len(summary) > limit:
+            result["truncated"] = True
+            summary = summary[:limit]
+        result["diff_summary"] = summary
+        return result
+
     result["first_diff_line"] = first_diff
 
     diff_lines = list(

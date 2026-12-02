@@ -132,11 +132,22 @@ export function permissionsFor(tools: readonly string[]): PermissionRule[] {
 export function taskText(task: SpecialistTask): string {
   const inputs = task.inputs ?? []
   // A blind reviewer never learns where its inputs come from.
-  const materials = !inputs.length
-    ? "无"
-    : task.context_mode === "blind"
-      ? `${inputs.map((_, index) => `input-${index + 1}`).join("、")}（用 research_read_input 按编号分段读取）`
-      : `${inputs.join("、")}（用 research_query 读取）`
+  let materials: string
+  if (!inputs.length) {
+    materials = "无"
+  } else if (task.context_mode === "blind") {
+    materials = `${inputs.map((_, index) => `input-${index + 1}`).join("、")}（用 research_read_input 按编号分段读取）`
+  } else if (inputs.some((ref) => ref.startsWith("spec/"))) {
+    materials = inputs
+      .map((ref, index) =>
+        ref.startsWith("spec/")
+          ? `input-${index + 1}（${ref}，用 research_read_input 按编号分段读取）`
+          : `${ref}（用 research_query 读取）`,
+      )
+      .join("、")
+  } else {
+    materials = `${inputs.join("、")}（用 research_query 读取）`
+  }
   return [
     `问题：${task.question}`,
     `目的：${task.purpose}`,

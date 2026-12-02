@@ -148,7 +148,7 @@ def test_sanitize_display_omits_primary_when_no_files():
 
 
 def test_real_telemetry_display_error_classes_all_sanitized(tmp_path):
-    """Replay every backend display rejection recorded in audit opencode_telemetry.sqlite3."""
+    """Replay every display-only rejection (both frontend schema and backend) recorded in opencode_telemetry.sqlite3."""
     if not REAL_TELEMETRY_DB.exists():
         pytest.skip("Local audit telemetry DB not present")
 
@@ -161,16 +161,35 @@ def test_real_telemetry_display_error_classes_all_sanitized(tmp_path):
             WHERE tool_name = 'research_publish'
               AND status != 'completed'
               AND error_text LIKE '%display%'
-              AND error_text NOT LIKE '%Invalid arguments for tool%'
             """
         )
     )
     con.close()
-    assert len(rows) >= 69
+
+    display_only_rows: list[tuple[str | None, str]] = []
+    frontend_display_only = 0
+    backend_display_only = 0
+    for preview, err_text in rows:
+        if "tool.input-json" in err_text:
+            continue
+        if "Invalid arguments for tool" in err_text:
+            head = err_text.split("Arguments provided:", 1)[0].replace("\\n", "\n")
+            issue_lines = [line.strip() for line in head.splitlines() if line.strip().startswith("- ")]
+            if not issue_lines or not all(line.startswith("- display") for line in issue_lines):
+                continue
+            frontend_display_only += 1
+            display_only_rows.append((preview, err_text))
+        else:
+            backend_display_only += 1
+            display_only_rows.append((preview, err_text))
+
+    assert frontend_display_only >= 95
+    assert backend_display_only >= 69
+    assert len(display_only_rows) >= 164
 
     items = [{"item_id": "report", "kind": "report", "source_path": "report.md", "object_kind": "file"}]
     replayed = 0
-    for preview, err_text in rows:
+    for preview, err_text in display_only_rows:
         display_obj = None
         pub_items = items
         if preview:
@@ -193,7 +212,17 @@ def test_real_telemetry_display_error_classes_all_sanitized(tmp_path):
                 pass
         if display_obj is None:
             # Synthesize exact failing class from recorded error message when preview was truncated.
-            if "overview" in err_text:
+            if "display.title: Missing key" in err_text and "display.overview: Missing key" in err_text:
+                display_obj = {"sections": [{"heading": "Findings", "items": ["ok"]}]}
+            elif "display.title: Missing key" in err_text:
+                display_obj = {"overview": "Valid overview without title"}
+            elif "display.overview: Missing key" in err_text:
+                display_obj = {"title": "Valid title without overview"}
+            elif "Expected string" in err_text:
+                display_obj = {"title": "Valid", "overview": "Valid", "sections": [{"heading": "H", "items": [123, "ok"]}]}
+            elif "Expected object" in err_text:
+                display_obj = {"title": "Valid", "overview": "Valid", "sections": [{"heading": "H", "items": ["ok"]}, "bad"]}
+            elif "overview" in err_text:
                 display_obj = {"title": "Valid", "overview": "x" * 520}
             elif "title" in err_text:
                 display_obj = {"title": "x" * 110, "overview": "Valid"}
@@ -224,7 +253,7 @@ def test_real_telemetry_display_error_classes_all_sanitized(tmp_path):
         normalize_display(sanitized, pub_items)
         replayed += 1
 
-    assert replayed == len(rows)
+    assert replayed == len(display_only_rows)
 
 
 def _bootstrap_service(tmp_path):
