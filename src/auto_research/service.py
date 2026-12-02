@@ -1107,7 +1107,20 @@ class NativeService:
                         context_lines=int(request.get("context_lines", 2)),
                     )
             elif method == "query":
-                if request.get('collection') == 'exploration_budget':
+                req_collection = request.get('collection')
+                if req_collection == 'reviews':
+                    req_collection = 'review_obligations'
+                req_ref = (
+                    frozen_refs.canonicalize_ref(request['ref'])
+                    if isinstance(request.get('ref'), str)
+                    else request.get('ref')
+                )
+                req_mref = (
+                    frozen_refs.canonicalize_ref(request['material_ref'], for_material=True)
+                    if isinstance(request.get('material_ref'), str)
+                    else request.get('material_ref')
+                )
+                if req_collection == 'exploration_budget':
                     budget = store.runtime_budget_status(host_id, session_id)['exploration']
                     items = ([{'kind':'allocation', **item} for item in budget.get('allocations', [])]
                              + [{'kind':'resource_lease', **item} for item in budget.get('resource_leases', [])])
@@ -1126,30 +1139,58 @@ class NativeService:
                     end = min(len(items), offset + limit)
                     value = {'summary':summary, 'items':items[offset:end], 'total':len(items),
                         'cursor': {'digest':digest, 'project_root':str(root), 'offset':end} if end < len(items) else None}
-                elif request.get('collection') == 'evidence':
-                    value = self.evidence.page(store, host=host_id, session=session_id, **{key: request[key] for key in
-                        ('refs', 'include_materials', 'draft_id', 'snapshot_id', 'cursor', 'material_ref', 'limit', 'scope_id') if key in request})
-                elif request.get('collection') in {'exploration_scopes', 'exploration_routes', 'exploration_decisions', 'exploration_results', 'exploration_intents', 'exploration_inbox'}:
-                    value = store.exploration_page(request['collection'], **{key: request[key] for key in
+                elif req_collection == 'evidence':
+                    cursor_obj = request.get('cursor') if isinstance(request.get('cursor'), dict) else None
+                    spec_mref = req_mref
+                    if not spec_mref and cursor_obj and isinstance(cursor_obj.get('material_ref'), str):
+                        spec_mref = frozen_refs.canonicalize_ref(cursor_obj['material_ref'], for_material=True)
+                    if isinstance(spec_mref, str) and spec_mref.startswith('spec/'):
+                        eff_offset = (
+                            cursor_obj.get('offset')
+                            if cursor_obj and cursor_obj.get('offset') is not None
+                            else request.get('offset', 0)
+                        )
+                        value = self._read_specialist_report(
+                            store,
+                            root,
+                            spec_mref,
+                            session_id=session_id,
+                            role=role,
+                            specialist_row=specialist_row,
+                            offset=eff_offset,
+                            limit=request.get('limit', 8192),
+                            expected_digest=request.get('expected_digest'),
+                        )
+                    else:
+                        ev_kwargs = {
+                            key: request[key]
+                            for key in ('refs', 'include_materials', 'draft_id', 'snapshot_id', 'cursor', 'limit', 'offset', 'scope_id')
+                            if key in request
+                        }
+                        if req_mref is not None:
+                            ev_kwargs['material_ref'] = req_mref
+                        value = self.evidence.page(store, host=host_id, session=session_id, **ev_kwargs)
+                elif req_collection in {'exploration_scopes', 'exploration_routes', 'exploration_decisions', 'exploration_results', 'exploration_intents', 'exploration_inbox'}:
+                    value = store.exploration_page(req_collection, **{key: request[key] for key in
                         ('cursor', 'limit', 'ref', 'scope_id') if key in request})
-                elif isinstance(request.get('ref'), str) and request['ref'].startswith('explore/scope/'):
-                    value = store.exploration_page('exploration_scopes', ref=request['ref'])
-                elif isinstance(request.get('ref'), str) and request['ref'].startswith('explore/route/'):
-                    value = store.exploration_page('exploration_routes', ref=request['ref'])
-                elif isinstance(request.get('ref'), str) and request['ref'].startswith('explore/decision/'):
-                    value = store.exploration_page('exploration_decisions', ref=request['ref'])
-                elif request.get('collection')=='adoptions':
+                elif isinstance(req_ref, str) and req_ref.startswith('explore/scope/'):
+                    value = store.exploration_page('exploration_scopes', ref=req_ref)
+                elif isinstance(req_ref, str) and req_ref.startswith('explore/route/'):
+                    value = store.exploration_page('exploration_routes', ref=req_ref)
+                elif isinstance(req_ref, str) and req_ref.startswith('explore/decision/'):
+                    value = store.exploration_page('exploration_decisions', ref=req_ref)
+                elif req_collection=='adoptions':
                     value = store.adoptions(**{key:request[key] for key in ('cursor','limit','node_id') if key in request})
-                elif request.get('collection') in {'review_candidates','review_obligations','review_events'}:
-                    value = store.review_page(request['collection'], **{key:request[key] for key in
+                elif req_collection in {'review_candidates','review_obligations','review_events'}:
+                    value = store.review_page(req_collection, **{key:request[key] for key in
                         ('cursor','limit','node_id','trigger_kind','generation','scope_owner','state','target_ref','change_id','obligation_id') if key in request})
-                elif request.get('collection') == 'checkpoint':
+                elif req_collection == 'checkpoint':
                     value = store.checkpoint_read(host_id, session_id)
-                elif isinstance(request.get("ref"), str) and request["ref"].startswith("spec/"):
+                elif isinstance(req_ref, str) and req_ref.startswith("spec/"):
                     value = self._read_specialist_report(
                         store,
                         root,
-                        request["ref"],
+                        req_ref,
                         session_id=session_id,
                         role=role,
                         specialist_row=specialist_row,
@@ -1157,21 +1198,21 @@ class NativeService:
                         limit=request.get("limit", 8192),
                         expected_digest=request.get("expected_digest"),
                     )
-                elif request.get("ref") and request.get("offset") is not None:
+                elif req_ref and request.get("offset") is not None:
                     value = store.reference_chunk(
-                        request["ref"],
+                        req_ref,
                         offset=request.get("offset", 0),
                         limit=request.get("limit", 8192), expected_digest=request.get("expected_digest"),
                     )
-                elif request.get("ref"):
-                    value = store.reference_query(request["ref"])
-                elif request.get("collection") in {"critical_now", "findings", "completed_findings"}:
-                    value = store.context_page(request["collection"], **{
+                elif req_ref:
+                    value = store.reference_query(req_ref)
+                elif req_collection in {"critical_now", "findings", "completed_findings"}:
+                    value = store.context_page(req_collection, **{
                         key: request[key] for key in ("cursor", "limit", "node_id", "kind", "query", "decision_refs", "final_ref") if key in request})
-                elif request.get("collection") == "hints":
+                elif req_collection == "hints":
                     value = store.hints_query(limit=request.get("limit", 8), offset=request.get("offset"),
                                               node_id=request.get("node_id"), klass=request.get("kind"), cursor=request.get("cursor"))
-                elif request.get("collection") == "review_todos":
+                elif req_collection == "review_todos":
                     value = store.history_page("review_todos", **{
                         key: request[key] for key in ("after", "upper_id", "limit", "node_id", "state", "trigger_kind", "project_id", "order", "cursor") if key in request})
                 elif any(
@@ -1188,19 +1229,19 @@ class NativeService:
                         after=request.get("after", 0),
                         limit=request.get("limit", 50),
                     )
-                elif request.get("collection"):
-                    if request["collection"] == "usage":
+                elif req_collection:
+                    if req_collection == "usage":
                         value = store.usage_page(
                             after=request.get("after", 0),
                             upper_id=request.get("upper_id"),
                             limit=request.get("limit", 50),
                         )
-                    elif request["collection"] == "changes":
+                    elif req_collection == "changes":
                         value = store.changes_page(
                             after=request.get("after", 0), limit=request.get("limit", 50)
                         )
                     else:
-                        value = store.history_page(request["collection"], **{
+                        value = store.history_page(req_collection, **{
                             key: request[key] for key in ("after", "upper_id", "limit", "project_id", "order", "cursor") if key in request})
                 else:
                     value = store.control_state(host_id, session_id)

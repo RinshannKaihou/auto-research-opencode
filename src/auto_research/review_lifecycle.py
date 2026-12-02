@@ -719,11 +719,40 @@ class ReviewStore:
                 if any(key in filters and filters[key] != value for key,value in cursor['filters'].items()):
                     raise ValidationError('read_view_changed: review filters changed')
                 filters = cursor['filters']
-            allowed = {'node_id','trigger_kind'} if collection=='review_candidates' else {'generation','scope_owner','state','target_ref','change_id'} if collection=='review_obligations' else {'obligation_id'}
+            if collection == 'review_obligations':
+                if 'node_id' in filters:
+                    node_owner = f"node:{filters.pop('node_id')}"
+                    if 'scope_owner' in filters and filters['scope_owner'] != node_owner:
+                        raise ValidationError('Unsupported review filters: conflicting node_id and scope_owner')
+                    filters['scope_owner'] = node_owner
+                if 'target_ref' in filters and isinstance(filters['target_ref'], str):
+                    filters['target_ref'] = frozen_refs.canonicalize_ref(filters['target_ref'])
+            allowed = (
+                {'node_id', 'trigger_kind'}
+                if collection == 'review_candidates'
+                else {'generation', 'scope_owner', 'state', 'target_ref', 'change_id', 'obligation_id'}
+                if collection == 'review_obligations'
+                else {'obligation_id', 'target_ref'}
+            )
             if set(filters) - allowed:
                 raise ValidationError('Unsupported review filters')
-            clause = ' AND '.join(f'{key}=?' for key in filters) or '1'
-            rows = [dict(r) for r in db.execute(f'SELECT rowid AS _row,* FROM {tables[collection]} WHERE {clause} ORDER BY rowid', tuple(filters.values()))]
+            if collection == 'review_events' and 'target_ref' in filters:
+                target_filter = frozen_refs.canonicalize_ref(filters.pop('target_ref'))
+                clauses = [f'e.{key}=?' for key in filters] + ['o.target_ref=?']
+                params = (*filters.values(), target_filter)
+                rows = [
+                    dict(r)
+                    for r in db.execute(
+                        f'SELECT e.rowid AS _row,e.* FROM review_lifecycle_events e '
+                        f'JOIN review_obligations o USING(obligation_id) '
+                        f'WHERE {" AND ".join(clauses)} ORDER BY e.rowid',
+                        params,
+                    )
+                ]
+                filters = {**filters, 'target_ref': target_filter}
+            else:
+                clause = ' AND '.join(f'{key}=?' for key in filters) or '1'
+                rows = [dict(r) for r in db.execute(f'SELECT rowid AS _row,* FROM {tables[collection]} WHERE {clause} ORDER BY rowid', tuple(filters.values()))]
             fingerprint = hashlib.sha256(encoded(rows).encode()).hexdigest()
             if cursor and cursor['fingerprint'] != fingerprint:
                 raise ValidationError('read_view_changed: review collection changed; refresh')

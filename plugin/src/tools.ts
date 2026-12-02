@@ -4,7 +4,7 @@
  * (dispatch, wait, finish, conclude) drive the autonomous loop instead, and
  * the delegate tools run node specialists.
  */
-import type { Spec } from "./schema"
+import { parameters, type Spec } from "./schema"
 import { coordinatorMayUseNative } from "./coordinator-boundary"
 
 export type Role = "main" | "node_core" | "specialist"
@@ -542,4 +542,46 @@ export function keepsTool(
   if (own) return own.roles.includes(role as Role)
   if (role === 'node_core') return true
   return coordinatorMayUseNative(name)
+}
+
+const DEFAULT_QUERY_KEYS = [
+  "ref", "collection", "query", "node_id", "kind", "status", "state",
+  "scope_owner", "target_ref", "obligation_id", "change_id",
+  "material_ref", "revision", "after", "offset", "limit", "cursor",
+] as const
+
+const DEFAULT_QUERY_DESCRIPTION =
+  "Read research state, collections (nodes, publications, knowledge, checkpoints, specialists, review_obligations, review_events, impacts, hints), or fixed refs (pub/P-NNN#item, spec/<task_id>, knowledge/K-NNN@rev, S-NNN). Use offset/limit to page long refs or spec/<task_id> specialist reports."
+
+const DEFAULT_PUBLISH_DESCRIPTION =
+  "Publish an immutable partial or complete stage with files (source_path) or inline items. Display is optional and normalized without blocking publication."
+
+/**
+ * Narrow exposed tool schemas to the active project mode so inactive
+ * exploration-v1 / evidence-v1 parameters neither consume prompt tokens nor
+ * bait models into invalid arguments.
+ */
+export function narrowModeTools(
+  tools: Record<string, { description: string; input: unknown }>,
+  opts: { role: string | undefined; explorationActive: boolean; evidenceContract: boolean },
+): void {
+  const isMain = opts.role === "main"
+  const queryTool = tools.research_query
+  if (queryTool && (!isMain || (!opts.explorationActive && !opts.evidenceContract))) {
+    const spec = TOOLS.find((t) => t.name === "research_query")!.parameters
+    queryTool.input = parameters(
+      Object.fromEntries(DEFAULT_QUERY_KEYS.map((key) => [key, spec[key]])),
+    )
+    queryTool.description = DEFAULT_QUERY_DESCRIPTION
+  }
+  const publishTool = tools.research_publish
+  if (publishTool && (!isMain || !opts.evidenceContract)) {
+    const spec = TOOLS.find((t) => t.name === "research_publish")!.parameters
+    publishTool.input = parameters(
+      Object.fromEntries(
+        Object.entries(spec).filter(([key]) => key !== "draft_id" && key !== "report_item_id"),
+      ),
+    )
+    publishTool.description = DEFAULT_PUBLISH_DESCRIPTION
+  }
 }

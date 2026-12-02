@@ -240,7 +240,10 @@ class QueryStore:
         if collection == "hints":
             return self.hints_query(limit=limit, offset=offset or None, node_id=node_id, klass=kind, cursor=cursor)
         if collection not in COLLECTIONS:
-            raise ValidationError(f"Unsupported history collection: {collection}")
+            valid = "nodes, publications, knowledge, checkpoints, specialists, review_obligations, review_events, impacts, hints, usage, changes"
+            raise ValidationError(
+                f"Unsupported history collection: {collection}. Valid default collections: {valid}"
+            )
         table, key = COLLECTIONS[collection]
         limit = max(1, min(int(limit or 50), 200))
         with self._read() as db:
@@ -403,7 +406,14 @@ class QueryStore:
             ).fetchone():
                 return self._frozen_query(db, ref, full=full)
             if ref.startswith("knowledge/"):
-                kid, revision = parse_knowledge_ref(ref)
+                if "@" in ref:
+                    kid, revision = parse_knowledge_ref(ref)
+                    lookup_ref = ref
+                else:
+                    kid = ref[len("knowledge/"):]
+                    latest = self._latest_revision(db, kid)
+                    revision = int(latest["revision"])
+                    lookup_ref = f"knowledge/{kid}@{revision}"
                 row = db.execute(
                     "SELECT e.kind,e.node_id,r.* FROM knowledge_entries e "
                     "JOIN knowledge_revisions r USING(knowledge_id) "
@@ -416,9 +426,9 @@ class QueryStore:
                     current_ref = f"knowledge/{kid}@{current['revision']}"
                     published_refs = [f"knowledge/{kid}@{r[0]}" for r in db.execute(
                         "SELECT DISTINCT revision FROM publication_knowledge WHERE knowledge_id=? ORDER BY revision", (kid,))]
-                    notices = epistemic.version_notices(db, ref)
-                    if current_ref != ref:
-                        notices.append({"notice": "newer_revision_exists", "source": ref, "current_ref": current_ref})
+                    notices = epistemic.version_notices(db, lookup_ref)
+                    if current_ref != lookup_ref:
+                        notices.append({"notice": "newer_revision_exists", "source": lookup_ref, "current_ref": current_ref})
                     return {"kind": "knowledge", "value": self._decode_knowledge(row, db),
                             "version_context": {"current_ref": current_ref, "published_refs": published_refs,
                                                 "version_notices": notices}}

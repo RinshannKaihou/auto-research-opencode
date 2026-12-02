@@ -79,9 +79,12 @@ def build_evidence_view(store, db, refs, scope_id=None):
             'ON s.scope_id=x.scope_id AND s.revision=x.revision ORDER BY s.scope_id', (generation,))
         scopes = [_decode(row, 'scope') for row in rows]
     if scope_id is not None:
-        scopes = [item for item in scopes if item['scope_id'] == scope_id]
-        if not scopes:
-            raise ValidationError('Unknown exploration scope in the current generation')
+        if scope_id == 'project' and not scopes:
+            scope_id = None
+        else:
+            scopes = [item for item in scopes if item['scope_id'] == scope_id]
+            if not scopes:
+                raise ValidationError('Unknown exploration scope in the current generation')
     scope = scopes[0] if scope_id is not None else (_current_scope(db, generation) if version >= 13 else None)
     routes, pending, scope_decisions = [], [], []
     for selected_scope in scopes:
@@ -501,11 +504,13 @@ class EvidenceCache:
         return snapshot
 
     def page(self, store, *, refs=None, include_materials=None, draft_id=None, snapshot_id=None, cursor=None,
-             material_ref=None, limit=None, host=None, session=None, scope_id=None):
+             material_ref=None, limit=None, offset=None, host=None, session=None, scope_id=None):
         if cursor is not None and not isinstance(cursor, dict):
             raise ValidationError('Evidence cursor must be an object')
         if material_ref or (cursor and cursor.get('part') == 'material'):
-            return self.materials.page(store, material_ref, cursor, limit)
+            return self.materials.page(store, material_ref, cursor, limit, offset=offset)
+        if isinstance(refs, list):
+            refs = [frozen_refs.canonicalize_ref(r) if isinstance(r, str) else r for r in refs]
         if cursor:
             if snapshot_id is not None and snapshot_id != cursor.get("snapshot_id"):
                 raise ValidationError("Evidence cursor does not match snapshot")
@@ -529,6 +534,8 @@ class EvidenceCache:
             raise ValidationError('Evidence cursor belongs to another conclusion draft')
         if refs is not None and sorted(set(refs)) != snapshot["view"]["roots"]:
             raise ConflictError("read_view_changed: evidence roots changed")
+        if scope_id == 'project' and snapshot['view'].get('scope_id') is None and not snapshot['view'].get('scopes'):
+            scope_id = None
         if scope_id is not None and scope_id != snapshot['view'].get('scope_id'):
             raise ConflictError('read_view_changed: exploration scope changed')
         is_decision = snapshot.get('draft_id') and snapshot.get('format_version') == 2

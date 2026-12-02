@@ -108,15 +108,28 @@ class MaterialReader:
                 raise ConflictError('material_changed: read the frozen material again')
             return data
 
-    def page(self, store, ref=None, cursor=None, limit=4096):
+    def page(self, store, ref=None, cursor=None, limit=4096, offset=None):
+        ref = frozen_refs.canonicalize_ref(ref, for_material=True) if ref is not None else None
+        cursor_ref = None
         if cursor:
-            if ref is not None and ref != cursor.get('material_ref'):
+            raw_cursor_ref = cursor.get('material_ref')
+            cursor_ref = (
+                frozen_refs.canonicalize_ref(raw_cursor_ref, for_material=True)
+                if raw_cursor_ref is not None
+                else None
+            )
+            if ref is not None and cursor_ref is not None and ref != cursor_ref:
                 raise ValidationError('Material cursor does not match reference')
-            ref = cursor.get('material_ref')
+            ref = ref or cursor_ref
         material = self.describe(store, ref)
-        if cursor and cursor.get('snapshot_id') != material['snapshot_id']:
+        if cursor and cursor.get('snapshot_id') is not None and cursor.get('snapshot_id') != material['snapshot_id']:
             raise ConflictError('material_changed: read the frozen material again')
-        start = cursor.get('offset') if cursor else 0
+        if cursor and 'offset' in cursor and cursor.get('offset') is not None:
+            start = cursor.get('offset')
+        elif offset is not None:
+            start = offset
+        else:
+            start = 0
         if type(start) is not int or not 0 <= start <= material['total_bytes']:
             raise ValidationError('Invalid material cursor offset')
         end = min(start + max(4, min(int(limit or 4096), 16384)), material['total_bytes'])

@@ -17,7 +17,7 @@ import { StorageClient } from "./src/storage"
 import { Research, findProjectRoot, guidanceNote, type CommandResult } from "./src/research"
 import { Engine, type ModelRef, type SessionHost, type ConclusionInput } from "./src/engine"
 import { BLIND_SYSTEM, Specialists, SPECIALIST_STALL_MS, SPECIALIST_TIMEOUT_MS, STOP_GRACE_MS, SUMMARY_GRACE_MS, specialistGraceForTest, specialistProgressEvent, type SpecialistTask } from "./src/specialists"
-import { TOOLS, keepsTool, type ToolDefinition } from "./src/tools"
+import { TOOLS, keepsTool, narrowModeTools, type ToolDefinition } from "./src/tools"
 import { COORDINATOR_NATIVE_READS, controlInstructions } from "./src/coordinator-boundary"
 import { STALE_CONTEXT_MARKER, markHistoryCacheBoundary, researchStateMessage, splitResearchContext } from "./src/context-placement"
 import { parameters, validateArgs } from "./src/schema"
@@ -889,12 +889,15 @@ export default Plugin.define({
         let markerUsed: typeof candidate
         let markerCleared = false
         let needsResearchTools = role === 'node_core'
+        let explorationActive = false
+        let evidenceContract = false
         if (role === "main") {
           const state = await research.call<any>("status", request.sessionID)
           const run = state.workflow?.run?.state
           const pause = state.workflow?.session?.pause_reason
           needsResearchTools = ['running', 'manual'].includes(run) && !pause
           const explorationPolicy = state.project?.config?.exploration_policy
+          explorationActive = explorationPolicy === 'exploration-v1' || Boolean(state.exploration_closing_allowed)
           const explorationMode = state.project?.config?.exploration_mode
             ?? (explorationPolicy === 'exploration-v1' ? 'on' : 'off')
           if (explorationMode === 'off') delete request.tools.research_exploration
@@ -921,7 +924,7 @@ export default Plugin.define({
               request.tools.research_decide.description='Exploration is off. Consider existing results and close or defer routes; do not create new work.'
             }
           }
-          const evidenceContract = state.project?.config?.conclusion_contract === 'evidence-v1'
+          evidenceContract = state.project?.config?.conclusion_contract === 'evidence-v1'
           if (!evidenceContract) delete request.tools.research_prepare_conclusion
           const conclude = request.tools.research_conclude
           if (conclude) {
@@ -963,6 +966,11 @@ export default Plugin.define({
           }
           if (pause === 'wait' && !finishing) delete request.tools.research_exploration
         }
+        narrowModeTools(request.tools as Record<string, { description: string; input: unknown }>, {
+          role,
+          explorationActive,
+          evidenceContract,
+        })
         if (role === 'node_core') {
           if (!await engine.nodeTurnAllowed(request.sessionID)) {
             needsResearchTools = false
