@@ -630,6 +630,70 @@ class WorkflowStore:
                         fields["task_id"],
                     ),
                 )
+                if fields.get("fault_pause") is True and fields["state"] == "failed":
+                    child_sid = task["session_id"]
+                    fault_reason = fields.get("fault_reason") or "fault"
+                    if child_sid:
+                        for assoc in db.execute(
+                            "SELECT association_id FROM associations WHERE session_id=?",
+                            (child_sid,),
+                        ).fetchall():
+                            for open_attempt in db.execute(
+                                "SELECT attempt_id, node_id FROM attempts WHERE association_id=? AND ended_at IS NULL",
+                                (assoc["association_id"],),
+                            ).fetchall():
+                                att_details = {
+                                    "reason": fault_reason,
+                                    "error": fields.get("error"),
+                                    "task_id": task["task_id"],
+                                }
+                                db.execute(
+                                    "UPDATE attempts SET state='stopped',ended_at=?,details=? WHERE attempt_id=?",
+                                    (at, encoded(att_details), open_attempt["attempt_id"]),
+                                )
+                                self._event(
+                                    db,
+                                    "attempt.finished",
+                                    {
+                                        "attempt_id": open_attempt["attempt_id"],
+                                        "state": "stopped",
+                                        "ended_at": at,
+                                        "reason": fault_reason,
+                                    },
+                                )
+                                self.queue_review_in_tx(
+                                    db,
+                                    "attempt-finished",
+                                    open_attempt["attempt_id"],
+                                    open_attempt["node_id"],
+                                )
+                            db.execute(
+                                "DELETE FROM focus_queue WHERE association_id=?",
+                                (assoc["association_id"],),
+                            )
+                        db.execute(
+                            "UPDATE workflow_sessions SET pause_reason=? WHERE session_id=? AND detached=0",
+                            (fault_reason, child_sid),
+                        )
+                    from .runtime_budget import _allocations_available
+                    if _allocations_available(db):
+                        db.execute(
+                            "UPDATE exploration_allocations SET resource_state=CASE WHEN resources='{}' "
+                            "THEN 'released' ELSE 'uncertain' END,updated_at=? "
+                            "WHERE task_id=? AND resource_state='held'",
+                            (at, task["task_id"]),
+                        )
+                    if child_sid and fields.get("notify_key"):
+                        self.notify_in_transaction(
+                            db,
+                            child_sid,
+                            {
+                                "kind": "failed",
+                                "key": fields["notify_key"],
+                                "summary": fields.get("notify_summary") or fields.get("error") or "node fault paused",
+                                "task_id": task["task_id"],
+                            },
+                        )
                 if fields["state"] in {"failed", "cancelled", "unverified"} and fields["state"] != task["state"]:
                     self.exploration_record_result(db, task["node_id"],
                         f"task:{task['task_id']}:{fields['state']}", fields["state"], None,

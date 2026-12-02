@@ -153,7 +153,15 @@ def test_fault_pause_task_transition_requires_explicit_flag(tmp_path):
             fields={"task_id": task["task_id"], "state": "failed", "error": "should fail"},
         )
 
-    # With fault_pause=True, running -> failed succeeds cleanly and releases the slot.
+    # With fault_pause=True, running -> failed succeeds cleanly, closes live child attempt, and releases the slot.
+    store.associate("opencode", "ses_node1", "assoc-n1")
+    store.focus("opencode", "ses_node1", node["node_id"], "node", "auto", "focus-n1")
+    with store._read() as db:
+        open_before = db.execute(
+            "SELECT COUNT(*) FROM attempts a JOIN associations s USING(association_id) WHERE s.session_id='ses_node1' AND a.ended_at IS NULL"
+        ).fetchone()[0]
+    assert open_before == 1
+
     call(
         "ses_main",
         "workflow",
@@ -164,9 +172,99 @@ def test_fault_pause_task_transition_requires_explicit_flag(tmp_path):
             "state": "failed",
             "error": "fault: output-limit",
             "fault_pause": True,
+            "fault_reason": "fault",
+            "notify_key": "failed:fault:1",
+            "notify_summary": "output-limit",
         },
     )
     with store._read() as db:
         row = db.execute("SELECT state, error FROM exploration_tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+        open_after = db.execute(
+            "SELECT COUNT(*) FROM attempts a JOIN associations s USING(association_id) WHERE s.session_id='ses_node1' AND a.ended_at IS NULL"
+        ).fetchone()[0]
+        notice = db.execute(
+            "SELECT kind, state FROM workflow_notifications WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+            (task["task_id"],),
+        ).fetchone()
     assert row["state"] == "failed"
     assert "output-limit" in (row["error"] or "")
+    assert open_after == 0
+    assert notice is not None and notice["kind"] == "failed"
+
+
+def test_small_context_preserves_review_challenges_across_all_budgets(tmp_path):
+    """P2 #4: Tight coordinator contexts (1000..2800 chars) must retain concrete review_challenges targets."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    service = NativeService(tmp_path / "registry.sqlite3")
+
+    def call(sid, method, op, **kwargs):
+        resp = service.handle(
+            {
+                "transport_id": op,
+                "operation_id": op,
+                "host_id": "opencode",
+                "session_id": sid,
+                "method": method,
+                **kwargs,
+            }
+        )
+        assert resp["ok"], resp
+        return resp["value"]
+
+    call("ses_main", "open", "open-1", root=str(root), cwd=str(root), goal="Preserve review challenges even under tight context caps")
+    call("ses_main", "workflow", "run-1", action="run", fields={"state": "running"})
+    call("ses_main", "focus", "focus-1", node_id=None, role="planner", mode="auto")
+
+    (root / "target.md").write_text("# Target proof\nClaim 1.\n", encoding="utf-8")
+    (root / "review.md").write_text("# Adversarial critique\nGap in Step 3.\n", encoding="utf-8")
+    pub_target = call(
+        "ses_main",
+        "publish",
+        "pub-target",
+        status="complete",
+        summary="Target publication",
+        gaps=[],
+        items=[{"item_id": "proof", "kind": "report", "source_path": "target.md"}],
+    )
+    pub_review = call(
+        "ses_main",
+        "publish",
+        "pub-review",
+        status="complete",
+        summary="Adversarial review",
+        gaps=[],
+        items=[{"item_id": "critique", "kind": "report", "source_path": "review.md"}],
+    )
+    target_ref = f"pub/{pub_target['publication_id']}#proof"
+    review_ref = f"pub/{pub_review['publication_id']}#critique"
+    store = NativeStore(root)
+    ob = store.review_promote(
+        {"target_ref": target_ref, "reason": "Audit key theorem", "scope_owner": "project"},
+        "rev-promote",
+        {"host_id": "opencode", "session_id": "ses_main"},
+    )
+    store.review_link(
+        {
+            "obligation_id": ob["obligation_id"],
+            "target_ref": target_ref,
+            "source_ref": review_ref,
+            "result": "challenges",
+            "complete": True,
+            "reason": "Step 3 uses unproved continuity bound",
+        },
+        "rev-link",
+        {"host_id": "opencode", "session_id": "ses_main"},
+    )
+
+    for budget in (1000, 1500, 2000, 2800, 4000, 12000):
+        ctx = store.context_shadow("opencode", "ses_main", max_chars=budget, profile="opencode-auto")["memory-v2"]["text"]
+        assert "## review_challenges" in ctx, f"review_challenges dropped at max_chars={budget}"
+        assert target_ref in ctx, f"target_ref {target_ref} missing at max_chars={budget}"
+        assert review_ref in ctx, f"review_ref {review_ref} missing at max_chars={budget}"
+        # Stable blocks that rendered must still appear BEFORE review_challenges.
+        ch_idx = ctx.index("## review_challenges")
+        for stable_name in ("project", "role_instructions", "control_instructions", "identity"):
+            marker = f"## {stable_name}\n"
+            if marker in ctx:
+                assert ctx.index(marker) < ch_idx, f"{stable_name} rendered after review_challenges at budget={budget}"

@@ -5940,7 +5940,130 @@ describe('tail wait completion', () => {
     expect(tasks.find((t: any) => t.task_id === t2.task_id)?.state).toBe('running')
   })
 
-  test('PR-2 1.5 negative control: user native_stop on node_core does not auto-fail the running task', async () => {
+  test('PR-2 1.5: fault-paused node closes its live attempt so parent can publish and conclude cleanly', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'conclude after fault-pause fixture' })
+    host.turn.start('ses_main')
+    await host.call('research_propose', 'ses_main', { question: 'Node 1', why_now: 'w1', plan: 'p1', root_reason: 'r1' })
+    const t1 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    await until(() => host.created.length === 1, 'X-001 launched')
+    const x1Session = host.created[0]!
+
+    await host.call('research_wait', 'ses_main', { task_ids: [t1.task_id] })
+    host.turn.end('ses_main')
+    await until(async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main waits')
+
+    // Two consecutive failures settle task + attempt + terminal failed notification atomically.
+    host.turn.start(x1Session)
+    host.turn.end(x1Session, 'failed')
+    await until(() => host.said(x1Session).some((m) => m.text.includes('上一轮出错，重试一次')), 'retry issued')
+    host.turn.start(x1Session)
+    host.turn.end(x1Session, 'failed')
+
+    await until(() => host.said('ses_main').some((m) => m.resume && m.text.includes('等待的节点有了结果')), 'main woken', 5000)
+
+    // Main now publishes a final report and concludes; must NOT be blocked by a lingering child attempt.
+    host.turn.start('ses_main')
+    writeFileSync(join(project, 'answer.md'), '# Final answer\nCompleted after recovering from failed node.\n')
+    const pub = await host.call('research_publish', 'ses_main', {
+      status: 'complete',
+      summary: 'Final deliverable after node failure',
+      items: [{ item_id: 'answer', kind: 'report', source_path: 'answer.md' }],
+    })
+    const concluded = await host.call('research_conclude', 'ses_main', {
+      summary: 'Concluded cleanly after X-001 fault pause',
+      final_ref: `pub/${pub.publication_id}#answer`,
+      outcome: 'partial',
+      gaps: ['X-001 failed on output limit'],
+      review: { status: 'unreviewed', refs: [], limitations: ['No external review'] },
+    })
+    expect(concluded.final_ref).toBe(`pub/${pub.publication_id}#answer`)
+    expect((await host.summary()).run.state).toBe('complete')
+  })
+
+  test('PR-2 1.5: transient settlement storage failure retries and succeeds; persistent failure avoids false wake', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'fault settlement storage resilience' })
+    host.turn.start('ses_main')
+    await host.call('research_propose', 'ses_main', { question: 'Node 1', why_now: 'w1', plan: 'p1', root_reason: 'r1' })
+    await host.call('research_propose', 'ses_main', { question: 'Node 2', why_now: 'w2', plan: 'p2', root_reason: 'r2' })
+    const t1 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    const t2 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-002' })
+    await until(() => host.created.length === 1, 'X-001 launched')
+    const x1 = host.created[0]!
+
+    await host.call('research_wait', 'ses_main', { task_ids: [t1.task_id, t2.task_id] })
+    host.turn.end('ses_main')
+    await until(async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main waits')
+
+    // Case 1: persistent failure on fault_pause settlement keeps X-001 running and NEVER wakes main.
+    const originalReq = StorageClient.prototype.request
+    let failCount = 0
+    StorageClient.prototype.request = function (this: StorageClient, method: string, fields: any, ...rest: any[]) {
+      if (method === 'workflow' && fields?.action === 'task_state' && fields?.fields?.fault_pause === true) {
+        failCount++
+        return Promise.reject(new Error('transient storage outage'))
+      }
+      return (originalReq as any).call(this, method, fields, ...rest)
+    } as typeof originalReq
+    try {
+      host.turn.start(x1)
+      host.turn.end(x1, 'failed')
+      await until(() => host.said(x1).some((m) => m.text.includes('上一轮出错，重试一次')), 'first retry')
+      host.turn.start(x1)
+      host.turn.end(x1, 'failed')
+      await until(() => failCount >= 3, 'all 3 settlement attempts failed', 5000)
+      await Bun.sleep(120)
+      const tasks = (await host.page('tasks')).items
+      expect(tasks.find((t: any) => t.task_id === t1.task_id)?.state).toBe('running')
+      expect((await host.rpc().session({ sessionID: 'ses_main' })).pauseReason).toBe('wait')
+      expect(host.said('ses_main').some((m) => m.resume && m.text.includes('等待的节点有了结果'))).toBe(false)
+    } finally {
+      StorageClient.prototype.request = originalReq
+    }
+  })
+
+  test('PR-2 1.5: single transient storage failure on fault settlement retries idempotently and succeeds', async () => {
+    const host2 = await load({ placement: 'tail' })
+    await host2.command('auto', 'ses_main', { goal: 'transient settlement retry succeeds' })
+    host2.turn.start('ses_main')
+    await host2.call('research_propose', 'ses_main', { question: 'Node A', why_now: 'wa', plan: 'pa', root_reason: 'ra' })
+    await host2.call('research_propose', 'ses_main', { question: 'Node B', why_now: 'wb', plan: 'pb', root_reason: 'rb' })
+    const ta = await host2.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    const tb = await host2.call('research_dispatch', 'ses_main', { node_id: 'X-002' })
+    await until(() => host2.created.length === 1, 'X-001 launched')
+    const xa = host2.created[0]!
+    await host2.call('research_wait', 'ses_main', { task_ids: [ta.task_id, tb.task_id] })
+    host2.turn.end('ses_main')
+    await until(async () => (await host2.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main waits 2')
+
+    const originalReq = StorageClient.prototype.request
+    let transientInjected = 0
+    StorageClient.prototype.request = function (this: StorageClient, method: string, fields: any, ...rest: any[]) {
+      if (method === 'workflow' && fields?.action === 'task_state' && fields?.fields?.fault_pause === true && transientInjected < 1) {
+        transientInjected++
+        return Promise.reject(new Error('one-shot transient sqlite busy'))
+      }
+      return (originalReq as any).call(this, method, fields, ...rest)
+    } as typeof originalReq
+    try {
+      host2.turn.start(xa)
+      host2.turn.end(xa, 'failed')
+      await until(() => host2.said(xa).some((m) => m.text.includes('上一轮出错，重试一次')), 'retry 2')
+      host2.turn.start(xa)
+      host2.turn.end(xa, 'failed')
+      await until(async () => {
+        const rows = (await host2.page('tasks')).items
+        return rows.find((t: any) => t.task_id === ta.task_id)?.state === 'failed'
+          && rows.find((t: any) => t.task_id === tb.task_id)?.state === 'running'
+      }, 'transient retry settles X-001 and launches X-002', 5000)
+      expect(transientInjected).toBe(1)
+    } finally {
+      StorageClient.prototype.request = originalReq
+    }
+  })
+
+  test('PR-2 1.5 negative control: user native_stop on node_core preserves running task and does NOT wake waiting main', async () => {
     const host = await load({ placement: 'tail' })
     await host.command('auto', 'ses_main', { goal: 'native stop preservation fixture' })
     host.turn.start('ses_main')
@@ -5949,11 +6072,20 @@ describe('tail wait completion', () => {
     await until(() => host.created.length === 1, 'X-001 launched')
     const x1Session = host.created[0]!
 
+    await host.call('research_wait', 'ses_main', { task_ids: [t1.task_id] })
+    host.turn.end('ses_main')
+    await until(async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main enters wait')
+
     host.turn.start(x1Session)
     host.turn.end(x1Session, 'interrupted')
     await until(async () => (await host.rpc().session({ sessionID: x1Session })).pauseReason === 'native_stop', 'native_stop recorded')
+    await Bun.sleep(150)
+
     const tasks = (await host.page('tasks')).items
     expect(tasks.find((t: any) => t.task_id === t1.task_id)?.state).toBe('running')
+    // P2 #3: Waiting coordinator must NOT be woken as if the task produced a terminal result.
+    expect((await host.rpc().session({ sessionID: 'ses_main' })).pauseReason).toBe('wait')
+    expect(host.said('ses_main').some((m) => m.resume && m.text.includes('等待的节点有了结果'))).toBe(false)
   })
 })
 

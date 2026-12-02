@@ -1925,24 +1925,50 @@ class MemoryStore:
             return view
         from .review_lifecycle import unresolved_challenges
         challenges=unresolved_challenges(db) if db.execute('PRAGMA user_version').fetchone()[0]>=11 else []
+        challenge_payload = None
         if challenges:
+            challenge_payload = {
+                'total': len(challenges),
+                'items': [
+                    {
+                        'target': r['target_ref'],
+                        'review_event': r['event_id'],
+                        'review_ref': json.loads(r['evidence_refs'])[0],
+                    }
+                    for r in challenges[:4]
+                ],
+                'expand': {'collection': 'critical_now', 'kind': 'review_challenge'},
+            }
             volatile_pos = next(
                 (i for i, (name, _) in enumerate(blocks) if name == "project_runtime"),
                 len(blocks),
             )
-            blocks.insert(volatile_pos,('review_challenges',{'total':len(challenges),
-                'items':[{'target':r['target_ref'],'review_event':r['event_id'],'review_ref':json.loads(r['evidence_refs'])[0]} for r in challenges[:4]],
-                'expand':{'collection':'critical_now','kind':'review_challenge'}}))
+            blocks.insert(volatile_pos, ('review_challenges', challenge_payload))
         rendered: list[str] = []
         omitted: list[str] = []
         used = 0
         included_refs = []
         max_chars = max(500, min(max_chars, 12000))
+        challenge_reserve = 0
+        if challenge_payload:
+            full_ch_len = len(f"## review_challenges\n{_encoded(challenge_payload)}") + 4
+            min_ch_payload = {
+                'total': challenge_payload['total'],
+                'items': challenge_payload['items'][:1],
+                'expand': challenge_payload['expand'],
+            }
+            min_ch_len = len(f"## review_challenges\n{_encoded(min_ch_payload)}") + 4
+            desired = min(full_ch_len, 1600)
+            challenge_reserve = min(desired, max(min_ch_len + 40, max_chars // 3))
+            challenge_reserve = min(challenge_reserve, max(0, max_chars - 240))
+        reserve_active = challenge_reserve > 0
         checkpoint_blocks=[(name,value) for name,value in blocks if name in {'checkpoint_recovery','checkpoint'}]
         blocks=[(name,value) for name,value in blocks if name not in {'checkpoint_recovery','checkpoint'}]
         position=next(i for i,(name,_) in enumerate(blocks) if name=='knowledge')
         blocks[position:position]=checkpoint_blocks
         for name, value in blocks:
+            if name == 'review_challenges':
+                reserve_active = False
             if (
                 value is None
                 or value == []
@@ -1952,8 +1978,10 @@ class MemoryStore:
                 or (name == "structure_hints" and not value["total"])
             ):
                 continue
+            effective_cap = max_chars - (challenge_reserve if reserve_active else 0)
+            tail_margin = 60 if name == "review_challenges" else 150
             allowance = min(
-                max_chars - used - 150,
+                effective_cap - used - tail_margin,
                 {
                     "project": 1000,
                     "identity": 400,
@@ -2055,7 +2083,7 @@ class MemoryStore:
             else:
                 value = bounded_value(value, allowance)
             text = f"## {name}\n{_encoded(value)}"
-            if used + len(text) + 2 <= max_chars:
+            if used + len(text) + 2 <= effective_cap:
                 rendered.append(text)
                 used += len(text) + 2
             else:

@@ -815,7 +815,7 @@ class RuntimeStore:
             exploration = notice and notice['kind'] == 'exploration_result'
             matched = notice and (notice['task_id'] in json.loads(current['waiting']) or exploration and notice['task_id'] is None)
             if (actor['pause_reason'] != 'wait' or not notice or notice['state'] != 'delivered'
-                    or notice['kind'] not in {'finished', 'stopped', 'failed', 'unknown', 'paused', 'exploration_result'}
+                    or notice['kind'] not in {'finished', 'stopped', 'failed', 'unknown', 'exploration_result'}
                     or not matched or exploration and not self._exploration_notice_pending(db, notice)):
                 raise ConflictError('The coordinator is not waiting for this delivered result')
             if previous:
