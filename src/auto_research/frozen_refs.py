@@ -19,7 +19,7 @@ from .errors import NotFoundError, ValidationError
 
 def is_frozen(ref) -> bool:
     """Dispatch only; parsing and validation remain in parse/resolve."""
-    return isinstance(ref, str) and ref.startswith(("pub/", "S-"))
+    return isinstance(ref, str) and ref.startswith(("pub/", "S-", "spec/"))
 
 
 def _path(text):
@@ -52,6 +52,13 @@ def parse(ref):
                 if slash:
                     value["subpath"] = subpath
             return value
+        if head.startswith("spec/"):
+            tid = head[5:]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tid):
+                return bad
+            if separator and _path(tail) != "report":
+                return bad
+            return {"form": "specialist_report", "specialist_task_id": tid}
         if re.fullmatch(r"S-\d+", head):
             value = {"form": "snapshot", "snapshot_id": head}
             if separator:
@@ -96,6 +103,16 @@ def resolve(db, root, ref):
             if subpath:
                 return _fail(result, "not_found", "subpath_missing")
             return result
+    elif "specialist_task_id" in parsed:
+        tid = result["specialist_task_id"] = parsed["specialist_task_id"]
+        row = db.execute("SELECT * FROM specialist_tasks WHERE task_id=?", (tid,)).fetchone()
+        if row is None:
+            return _fail(result, "not_found", "specialist_missing")
+        raw_result = json.loads(row["result"] or "{}") if row["result"] else {}
+        artifact = raw_result.get("artifact") if isinstance(raw_result, dict) else None
+        if not isinstance(artifact, dict) or not artifact.get("version"):
+            return _fail(result, "unavailable", "specialist_report_missing")
+        version, kind = artifact.get("version"), artifact.get("kind", "file")
     else:
         sid = result["snapshot_id"] = parsed["snapshot_id"]
         row = db.execute("SELECT * FROM snapshots WHERE snapshot_id=?", (sid,)).fetchone()

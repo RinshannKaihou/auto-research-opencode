@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { reviewCard } from "../src/board/review"
 import {
   fit,
   formatDuration,
@@ -166,5 +167,34 @@ describe("host runtime", () => {
       }
     }
     expect(offenders).toEqual([])
+  })
+})
+
+describe("PR-3 1.6 review obligation orthogonal display", () => {
+  test("reviewCard separates out_of_scope from historical completed review_status and surfaces specialist_task_id", () => {
+    const card = reviewCard({
+      obligation_id: "RO-hard02",
+      generation: 1,
+      scope_owner: "project",
+      target_ref: "pub/P-004#part1",
+      state: "out_of_scope",
+      scope_status: "out_of_scope",
+      review_status: "completed",
+      events: [
+        {
+          action: "completed",
+          reason: "Portmanteau open-set counterexample",
+          evidence_refs: ["spec/S-0123456789abcdef0123"],
+          scope_snapshot: { result: "challenges", specialist_task_id: "S-0123456789abcdef0123" },
+        },
+      ],
+    })
+    expect(card.title).toContain("任务已完成")
+    expect(card.title).toContain("已离开范围")
+    expect(card.sections[0]!.lines).toContain("作用域：已离开范围（风险保留）")
+    expect(card.sections[0]!.lines).toContain("审阅状态：任务已完成")
+    expect(card.sections[1]!.lines).toContain("专家任务：S-0123456789abcdef0123")
+    const specLink = card.links.find((l) => l.ref === "spec/S-0123456789abcdef0123")
+    expect(specLink?.file).toBe(true)
   })
 })

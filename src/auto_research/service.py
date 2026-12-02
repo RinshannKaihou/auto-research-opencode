@@ -23,7 +23,7 @@ from .artifacts import ArtifactStore, _open_source
 from .migration import preflight, recovery_preview
 from .native_store import NativeStore, SCHEMA_VERSION
 from .memory_store import KINDS, STATUSES
-from .errors import ConflictError, ValidationError
+from .errors import ConflictError, NotFoundError, ValidationError
 
 MAX_REQUEST = 64 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -1080,6 +1080,32 @@ class NativeService:
                     store, root, request.get("ref"), offset=request.get("offset", 0),
                     limit=request.get("limit", 32768),
                 )
+            elif method == "artifact_export":
+                from . import artifact_ops
+                allowed_root = Path(role["cwd"]) if role and role.get("cwd") else root
+                with store._read() as db:
+                    value = artifact_ops.export_frozen_file(
+                        db,
+                        root,
+                        allowed_root,
+                        request.get("ref"),
+                        request.get("target_path"),
+                        overwrite=bool(request.get("overwrite", True)),
+                    )
+            elif method == "artifact_diff":
+                from . import artifact_ops
+                allowed_root = Path(role["cwd"]) if role and role.get("cwd") else root
+                with store._read() as db:
+                    value = artifact_ops.diff_frozen_and_target(
+                        db,
+                        root,
+                        allowed_root,
+                        request.get("left_ref"),
+                        request.get("right"),
+                        max_hunks=int(request.get("max_hunks", 8)),
+                        max_diff_chars=int(request.get("max_diff_chars", 4000)),
+                        context_lines=int(request.get("context_lines", 2)),
+                    )
             elif method == "query":
                 if request.get('collection') == 'exploration_budget':
                     budget = store.runtime_budget_status(host_id, session_id)['exploration']
@@ -1119,6 +1145,18 @@ class NativeService:
                         ('cursor','limit','node_id','trigger_kind','generation','scope_owner','state','target_ref','change_id','obligation_id') if key in request})
                 elif request.get('collection') == 'checkpoint':
                     value = store.checkpoint_read(host_id, session_id)
+                elif isinstance(request.get("ref"), str) and request["ref"].startswith("spec/"):
+                    value = self._read_specialist_report(
+                        store,
+                        root,
+                        request["ref"],
+                        session_id=session_id,
+                        role=role,
+                        specialist_row=specialist_row,
+                        offset=request.get("offset", 0),
+                        limit=request.get("limit", 8192),
+                        expected_digest=request.get("expected_digest"),
+                    )
                 elif request.get("ref") and request.get("offset") is not None:
                     value = store.reference_chunk(
                         request["ref"],
@@ -1855,6 +1893,83 @@ class NativeService:
         return {"request_id": transport_id, "ok": True, "value": redact(value),
                 'replayed': store.last_replayed if store else None,
                 **({'invocation_context':invocation} if invocation else {})}
+
+    def _read_specialist_report(
+        self,
+        store,
+        root: Path,
+        ref: str,
+        *,
+        session_id: str,
+        role: dict | None,
+        specialist_row,
+        offset=0,
+        limit=8192,
+        expected_digest=None,
+    ) -> dict:
+        if specialist_row is not None or (role and role.get("role") == "specialist"):
+            raise ValueError("Specialists may not read archived specialist reports")
+        parsed = frozen_refs.parse(ref)
+        if parsed.get("form") != "specialist_report":
+            raise ValidationError(f"Unsupported specialist report reference: {ref}")
+        task_id = parsed["specialist_task_id"]
+        with store._read() as db:
+            task = db.execute(
+                "SELECT * FROM specialist_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if task is None:
+                raise NotFoundError(f"{ref}: specialist_missing")
+            is_parent = task["parent_session_id"] == session_id
+            is_active_main = bool(
+                role and role.get("role") == "main" and not role.get("detached")
+            )
+            if not (is_parent or is_active_main):
+                raise ValueError(
+                    "Only the delegating parent session or project main may read this specialist report"
+                )
+            resolution, source = frozen_refs.open(db, root, ref)
+        if resolution["outcome"] == "not_found":
+            raise NotFoundError(resolution["message"])
+        if resolution["outcome"] != "resolved" or source is None or not source.is_file():
+            raise ValidationError(resolution["message"])
+        digest = resolution["object"]["version"]
+        if expected_digest is not None and digest != expected_digest:
+            raise ValidationError(
+                "read_view_changed: specialist report digest mismatch; refresh the reference"
+            )
+        raw_text = source.read_text(encoding="utf-8")
+        body = None
+        try:
+            parsed_body = json.loads(raw_text)
+            if isinstance(parsed_body, dict):
+                body = parsed_body
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and isinstance(body.get("output"), list):
+            text = "\n".join(
+                str(part.get("text", ""))
+                for part in body["output"]
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        else:
+            text = raw_text
+        start = max(0, int(offset or 0))
+        page_limit = max(1, min(int(limit or 8192), 32768))
+        end = min(len(text), start + page_limit)
+        return {
+            "kind": "specialist-report",
+            "ref": f"spec/{task_id}",
+            "task_id": task_id,
+            "state": task["state"],
+            "stop_reason": body.get("stop_reason") if isinstance(body, dict) else None,
+            "incomplete": bool(body.get("incomplete")) if isinstance(body, dict) else False,
+            "unverified": bool(body.get("unverified")) if isinstance(body, dict) else False,
+            "text": text[start:end],
+            "offset": start,
+            "next_offset": end if end < len(text) else None,
+            "total_chars": len(text),
+            "content_sha256": digest,
+        }
 
 
 def serve(service, source, output):

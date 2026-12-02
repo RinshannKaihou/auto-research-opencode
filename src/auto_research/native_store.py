@@ -1100,14 +1100,19 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
                     "knowledge_refs": _copy(raw.get("knowledge_refs", [])),
                 }
             )
+        display_warnings: list[str] = []
         if display is not None:
-            from .publication_display import DISPLAY_ID, DISPLAY_KIND, normalize_display
+            from .publication_display import DISPLAY_ID, DISPLAY_KIND, sanitize_display
             if DISPLAY_ID in seen or any(item["kind"] == DISPLAY_KIND for item in normalized):
                 raise ValidationError("Reserved publication display item conflicts with supplied items")
-            normalized.append({"item_id": DISPLAY_ID, "kind": DISPLAY_KIND,
-                               "content": normalize_display(display, normalized),
-                               "object_version": None, "object_kind": None,
-                               "source_path": None, "knowledge_refs": []})
+            sanitized_display, display_warnings = sanitize_display(
+                display, normalized, fallback_summary=summary if isinstance(summary, str) else None
+            )
+            if sanitized_display is not None:
+                normalized.append({"item_id": DISPLAY_ID, "kind": DISPLAY_KIND,
+                                   "content": sanitized_display,
+                                   "object_version": None, "object_kind": None,
+                                   "source_path": None, "knowledge_refs": []})
         payload = {
             "host_id": host_id,
             "session_id": session_id,
@@ -1237,6 +1242,8 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
                             appendix_digest, draft['basis_digest']))
                 refs.append(f'pub/{publication_id}#evidence-appendix')
             value = {"publication_id": publication_id, "refs": refs, "created_at": at}
+            if display_warnings:
+                value["display_warnings"] = list(display_warnings)
             if draft:
                 value.update(draft_id=draft_id, appendix_ref=f'pub/{publication_id}#evidence-appendix')
             if status == "complete":

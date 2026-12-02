@@ -29,6 +29,8 @@ export interface RuntimeState {
    * terminal call; it anchors the input boundary in the native transcript.
    */
   waitFinishes?: Map<string, { execution: string; waiting: string[]; kind?: "wait" | "finish"; step?: string }>
+  /** Active finishing-turn tool barrier keyed by sessionID -> executionToken. */
+  finishingGuard?: Map<string, string>
   /**
    * One entry per terminal tool call that is still awaiting the service. Each
    * call owns its own object so a failed sibling cannot clear a successful

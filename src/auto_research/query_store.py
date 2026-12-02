@@ -149,7 +149,8 @@ class QueryStore:
             value["payload"] = json.loads(value["payload"])
         elif collection == "specialists":
             value["inputs"] = json.loads(value["inputs"])
-            value["result"] = json.loads(value["result"]) if value["result"] else None
+            raw_result = json.loads(value["result"]) if value["result"] else None
+            value["result"] = MemoryStore._decorate_specialist_result(value.get("task_id"), raw_result)
             value["exit_verified"] = bool(value["exit_verified"])
         elif collection == "knowledge":
             entry = db.execute(
@@ -379,6 +380,11 @@ class QueryStore:
                 value = self._decode_page_row(db, "publications", row, full=full)
                 if resolution.get("item_id"):
                     value = next((i for i in value["items"] if i["item_id"] == resolution["item_id"]), {})
+        elif resolution.get("specialist_task_id"):
+            row = db.execute("SELECT rowid AS _cursor,* FROM specialist_tasks WHERE task_id=?",
+                             (resolution["specialist_task_id"],)).fetchone()
+            if row:
+                value = self._decode_page_row(db, "specialists", row, full=full)
         elif resolution.get("snapshot_id"):
             if resolution["kind"] == "snapshot":
                 row = db.execute("SELECT rowid AS _cursor,* FROM snapshots WHERE snapshot_id=?",

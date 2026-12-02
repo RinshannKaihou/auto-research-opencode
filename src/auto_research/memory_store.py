@@ -1821,18 +1821,15 @@ class MemoryStore:
                                  "Only an explicit /research auto can resume autonomous research.")
                 control_override = (f"Run state: {run_state}; session pause reason: {pause_reason or 'none'}. "
                                     "Ordinary user messages do not resume research. Preserve existing evidence and report the pause.")
-        project_block = {"goal": project["goal"], "control": project["control"], "run_state": run_state,
-                         "pause_reason": pause_reason}
+        project_block = {"goal": project["goal"], "control": project["control"]}
+        project_runtime = {"run_state": run_state, "pause_reason": pause_reason}
         if pause_reason == "awaiting_user" and project["config"].get("pending_exploration_question"):
-            project_block["pending_question"] = project["config"]["pending_exploration_question"]
+            project_runtime["pending_question"] = project["config"]["pending_exploration_question"]
         blocks = [
+            # Render all STABLE_CONTEXT_BLOCKS first so max_chars=12000 truncation
+            # never evicts stable blocks (e.g. ## index, ## frozen_context) and
+            # mutates request.system prefixes.
             ("project", project_block),
-            ("conclusion", self.conclusion_view(db) or (
-                {"contract_status": "not_recorded"} if db.execute(
-                    "SELECT 1 FROM workflow_project WHERE state='complete'"
-                ).fetchone() else None
-            )),
-            ("checkpoint_recovery", checkpoint_info),
             ("role_instructions", OPENCODE_MANUAL_ROLE if profile == "opencode-manual" else (role_override or (_main_role_text(project["config"]) if session and session["role"] == "main" else OPENCODE_AUTO_ROLES.get(session["role"] if session else "", "Follow the assigned research role."))) if profile == "opencode-auto" else {
                 "main": "Coordinate inventory, planning, dispatch, synthesis and continuation. Propose then dispatch node work; full coding and experiments belong to node_core. Do not use research_finish. In manual mode prepare the plan; /research auto enables node execution. If the user requests plan confirmation, submit the complete plan and wait; clarification answers alone do not approve it. Record acceptance criteria in plans/checkpoints and report evidence, gaps and stopping reasons. A successor must declare its actual predecessors and fixed inputs; a handoff failure does not make it a root. Already authorized execution needs no extra confirmation.",
                 "node_core": "Own this node's planning, coding, experiments and analysis. Delegate bounded read-only specialists, publish node findings and use research_finish to end the work segment. Put explicit evidence references, scope and known applicability limits into structured knowledge fields; do not invent missing conditions.",
@@ -1850,6 +1847,12 @@ class MemoryStore:
                 },
             ),
             (
+                "index",
+                {
+                    "query": "Use research_query with query/kind/node_id/cursor to expand project memory."
+                },
+            ),
+            (
                 "task",
                 json.loads(task["context"])
                 if task
@@ -1860,6 +1863,16 @@ class MemoryStore:
                 ),
             ),
             ("specialist_task", self._decode_specialist(specialist) if specialist else None),
+            ("frozen_context", frozen_context),
+            ("method_guidance", guidance_cards),
+            # Volatile blocks follow (routed to the temporary <research_state> tail in tail mode).
+            ("project_runtime", project_runtime),
+            ("conclusion", self.conclusion_view(db) or (
+                {"contract_status": "not_recorded"} if db.execute(
+                    "SELECT 1 FROM workflow_project WHERE state='complete'"
+                ).fetchone() else None
+            )),
+            ("checkpoint_recovery", checkpoint_info),
             (
                 "attempt",
                 {k: attempt[k] for k in ("attempt_id", "node_id", "role", "mode", "state")}
@@ -1876,7 +1889,6 @@ class MemoryStore:
             ("retracted_refs", retracted_refs),
             ("knowledge", knowledge),
             ("questions", questions),
-            ("frozen_context", frozen_context),
             (
                 "checkpoint",
                 {
@@ -1887,15 +1899,25 @@ class MemoryStore:
                 if checkpoint
                 else None,
             ),
-            ("method_guidance", guidance_cards),
             ("recent_node_notes", list(reversed(notes))),
-            (
-                "index",
-                {
-                    "query": "Use research_query with query/kind/node_id/cursor to expand project memory."
-                },
-            ),
         ]
+        budget_snapshot = None
+        if coordinator and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+            budget = self.runtime_budget_summary(db)
+            if budget.get('available'):
+                ub = budget.get('usage_breakdown') or {}
+                total_in = int(ub.get('input_uncached') or 0) + int(ub.get('cache_read') or 0)
+                if total_in > 0 or int(ub.get('output_gen') or 0) > 0 or budget.get('remaining_wall_seconds') is not None:
+                    budget_snapshot = {
+                        'gen': int(ub.get('output_gen') or 0),
+                        'uncached_in': int(ub.get('input_uncached') or 0),
+                        'cache_hit_pct': round(100.0 * int(ub.get('cache_read') or 0) / total_in, 1) if total_in > 0 else 0.0,
+                        'compaction': int(ub.get('compaction_tokens') or 0),
+                    }
+                    if budget.get('remaining_wall_seconds') is not None:
+                        budget_snapshot['remaining_wall_s'] = budget['remaining_wall_seconds']
+        if budget_snapshot is not None:
+            blocks.append(('budget_snapshot', budget_snapshot))
         if policy == "memory-r1-v1":
             from .context_policy import render_context
             if decision_refs is not None and not isinstance(decision_refs, list):
@@ -1918,22 +1940,58 @@ class MemoryStore:
             view['exploration_policy'] = project['config'].get('exploration_policy', 'off')
             view['conclusion_contract'] = project['config'].get('conclusion_contract', 'legacy-v1')
             return view
-        from .review_lifecycle import unresolved_challenges
+        from .review_lifecycle import extract_challenge_specialist_id, unresolved_challenges
         challenges=unresolved_challenges(db) if db.execute('PRAGMA user_version').fetchone()[0]>=11 else []
+        challenge_payload = None
         if challenges:
-            blocks.insert(0,('review_challenges',{'total':len(challenges),
-                'items':[{'target':r['target_ref'],'review_event':r['event_id'],'review_ref':json.loads(r['evidence_refs'])[0]} for r in challenges[:4]],
-                'expand':{'collection':'critical_now','kind':'review_challenge'}}))
+            challenge_items = []
+            for r in challenges[:4]:
+                item = {
+                    'target': r['target_ref'],
+                    'review_event': r['event_id'],
+                    'review_ref': json.loads(r['evidence_refs'])[0],
+                }
+                if r['reason']:
+                    item['reason'] = r['reason'][:180]
+                spec_id = extract_challenge_specialist_id(r)
+                if spec_id:
+                    item['specialist_task_id'] = spec_id
+                challenge_items.append(item)
+            challenge_payload = {
+                'total': len(challenges),
+                'items': challenge_items,
+                'expand': {'collection': 'critical_now', 'kind': 'review_challenge'},
+            }
+            volatile_pos = next(
+                (i for i, (name, _) in enumerate(blocks) if name == "project_runtime"),
+                len(blocks),
+            )
+            blocks.insert(volatile_pos, ('review_challenges', challenge_payload))
         rendered: list[str] = []
         omitted: list[str] = []
         used = 0
         included_refs = []
         max_chars = max(500, min(max_chars, 12000))
+        challenge_reserve = 0
+        if challenge_payload:
+            full_ch_len = len(f"## review_challenges\n{_encoded(challenge_payload)}") + 4
+            min_ch_payload = {
+                'total': challenge_payload['total'],
+                'items': challenge_payload['items'][:1],
+                'expand': challenge_payload['expand'],
+            }
+            min_ch_len = len(f"## review_challenges\n{_encoded(min_ch_payload)}") + 4
+            desired = min(full_ch_len, 1600)
+            challenge_reserve = min(desired, max(min_ch_len + 40, max_chars // 3))
+            challenge_reserve = min(challenge_reserve, max(0, max_chars - 240))
+        reserve_active = challenge_reserve > 0
         checkpoint_blocks=[(name,value) for name,value in blocks if name in {'checkpoint_recovery','checkpoint'}]
         blocks=[(name,value) for name,value in blocks if name not in {'checkpoint_recovery','checkpoint'}]
         position=next(i for i,(name,_) in enumerate(blocks) if name=='knowledge')
         blocks[position:position]=checkpoint_blocks
         for name, value in blocks:
+            if name == 'review_challenges':
+                reserve_active = False
             if (
                 value is None
                 or value == []
@@ -1943,8 +2001,10 @@ class MemoryStore:
                 or (name == "structure_hints" and not value["total"])
             ):
                 continue
+            effective_cap = max_chars - (challenge_reserve if reserve_active else 0)
+            tail_margin = 60 if name == "review_challenges" else 150
             allowance = min(
-                max_chars - used - 150,
+                effective_cap - used - tail_margin,
                 {
                     "project": 1000,
                     "identity": 400,
@@ -2046,7 +2106,7 @@ class MemoryStore:
             else:
                 value = bounded_value(value, allowance)
             text = f"## {name}\n{_encoded(value)}"
-            if used + len(text) + 2 <= max_chars:
+            if used + len(text) + 2 <= effective_cap:
                 rendered.append(text)
                 used += len(text) + 2
             else:
@@ -2301,10 +2361,27 @@ class MemoryStore:
         return self._mutate("specialist.create", payload, request_id, work)
 
     @staticmethod
+    def _decorate_specialist_result(task_id: str | None, result: Any) -> Any:
+        if not isinstance(result, dict):
+            return result
+        decorated = dict(result)
+        decorated.pop("report_path", None)
+        artifact = decorated.get("artifact")
+        if task_id and isinstance(artifact, dict) and artifact.get("version"):
+            report_ref = f"spec/{task_id}"
+            decorated["report_ref"] = report_ref
+            decorated.setdefault(
+                "read_hint",
+                f"Archived full report: call research_query(ref='{report_ref}', offset=0, limit=8192); do not read .research/ directly.",
+            )
+        return decorated
+
+    @staticmethod
     def _decode_specialist(row: sqlite3.Row) -> dict:
         value = dict(row)
         value["inputs"] = json.loads(value["inputs"])
-        value["result"] = json.loads(value["result"]) if value["result"] else None
+        raw_result = json.loads(value["result"]) if value["result"] else None
+        value["result"] = MemoryStore._decorate_specialist_result(value.get("task_id"), raw_result)
         value["exit_verified"] = bool(value["exit_verified"])
         return value
 

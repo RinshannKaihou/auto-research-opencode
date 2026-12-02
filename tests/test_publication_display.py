@@ -42,13 +42,29 @@ def test_display_publish_roundtrip_and_immutable_retry(tmp_path):
 
 @pytest.mark.parametrize("metadata", [display(primary_item_id="absent"), display(title="x"*81),
                                      display(sections=[{"heading":"H", "items":[]}]), display(overview=None)])
-def test_invalid_display_rejected_before_publication(tmp_path, metadata):
+def test_invalid_display_sanitized_without_blocking_publication(tmp_path, metadata):
+    store, _, _ = initialized(tmp_path)
+    store.focus("host", "main", None, "planner", "manual", "focus")
+    pub = store.publish_metadata("host", "main", "partial", "summary", [],
+                                 [{"item_id":"report", "source_path":"report.md", "object_kind":"file"}],
+                                 "publish", display=metadata)
+    assert pub["display_warnings"]
+    page = workbench_read.page(store, "publications")
+    assert page["total"] == 1
+    assert page["items"][0]["publication_id"] == pub["publication_id"]
+    assert page["items"][0]["display"] is not None
+    assert len(page["items"][0]["display"]["title"]) <= 80
+    assert len(page["items"][0]["display"]["overview"]) <= 400
+
+
+def test_core_publication_defects_still_rejected(tmp_path):
     store, _, _ = initialized(tmp_path)
     store.focus("host", "main", None, "planner", "manual", "focus")
     with pytest.raises(ValidationError):
         store.publish_metadata("host", "main", "partial", "summary", [],
-                               [{"item_id":"report", "source_path":"report.md", "object_kind":"file"}],
-                               "publish", display=metadata)
+                               [{"item_id": "dup"}, {"item_id": "dup"}], "dup-items")
+    with pytest.raises(ValidationError):
+        store.publish_metadata("host", "main", "partial", "", [], [], "empty-summary")
     assert workbench_read.page(store, "publications")["total"] == 0
 
 
