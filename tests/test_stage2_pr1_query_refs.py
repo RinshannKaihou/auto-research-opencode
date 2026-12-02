@@ -164,12 +164,11 @@ def test_query_aliases_review_filters_material_cursor_and_specialist_auth(tmp_pa
     by_target = call("query", collection="review_events", target_ref=f"{pub_id}#report", limit=1)
     assert by_target["available"] is True
     assert len(by_target["items"]) == 1
-    # Adding a new filter onto an existing cursor resets to page 0 cleanly with cursor_reset=True
+    # Adding a new filter onto an unfiltered cursor raises filters-changed rather than silently ignoring it
     unfiltered_ev = call("query", collection="review_events", limit=1)
     if unfiltered_ev["cursor"] is not None:
-        reset_ev = call("query", collection="review_events", obligation_id="RO-nonexistent", limit=1, cursor=unfiltered_ev["cursor"])
-        assert reset_ev["items"] == []
-        assert reset_ev.get("cursor_reset") is True
+        with pytest.raises(ValidationError, match="filters changed"):
+            call("query", collection="review_events", obligation_id="RO-nonexistent", limit=1, cursor=unfiltered_ev["cursor"])
 
     # 5. Helpful unsupported collection message
     with pytest.raises(ValidationError, match="Valid default collections"):
