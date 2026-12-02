@@ -202,8 +202,7 @@ export const TOOLS: ToolDefinition[] = [
         type: "object",
         additionalProperties: true,
         properties: {},
-        description:
-          "Optional presentation card ({title <=80 chars, overview <=400 chars, sections: [{heading, items}], primary_item_id}). Malformed fields are normalized without blocking publication.",
+        description: "Optional card ({title, overview, sections, primary_item_id}); normalized automatically.",
       },
       gaps: { type: "array", items: { type: "string" } },
       items: {
@@ -221,6 +220,8 @@ export const TOOLS: ToolDefinition[] = [
         },
       },
       knowledge_refs: { type: "array", items: { type: "string" } },
+      is_deliverable: { type: "boolean", description: "Mark as project deliverable." },
+      export_to: { type: "string", description: "Relative path (e.g. answer.md) for verified export." },
     },
     fields: (args) => ({ ...args, gaps: args.gaps ?? [], items: args.items ?? [], knowledge_refs: args.knowledge_refs ?? [] }),
   },
@@ -380,29 +381,28 @@ TOOLS.push(
 
 /** One specialist task; the names follow the DSH plugin's research_delegate. */
 const SPECIALIST_TASK: Record<string, Spec> = {
-  label: { type: "string", required: true, description: "Short name shown in the session list." },
-  question: { type: "string", required: true },
-  purpose: { type: "string", required: true },
+  label: { type: "string", description: "Short task name." },
+  question: { type: "string", description: "Question or audit task for the specialist." },
   inputs: {
     type: "array",
     items: { type: "string" },
-    description: "Frozen research references the specialist reads, for example pub/P-001#report or S-001#path.",
+    description: "Frozen refs (e.g. pub/P-001#report, S-001#path, spec/<task_id>).",
+  },
+  context_mode: {
+    type: "string",
+    enum: ["research", "blind"],
+    description: "research (default): workspace + records. blind: assigned pub/P-...#item inputs only via research_read_input.",
   },
   tool_scope: {
     type: "array",
     items: { type: "string", enum: ["read", "glob", "grep", "research_query", "research_read_input"] },
-    description: "Optional narrower subset of the specialist's read-only tools.",
+    description: "Optional read-only subset (blind mode always uses research_read_input only).",
   },
   node_id: { type: "string" },
-  context_mode: {
-    type: "string",
-    enum: ["research", "blind"],
-    description:
-      "research (default): the specialist also reads your workspace and the research records. blind: it sees only the inputs, as input-1, input-2…, read with research_read_input; no workspace, records, project background or conclusions. Blind inputs must be published files (pub/P-…#item).",
-  },
-  deliverable: { type: "string", required: true },
-  completion_criteria: { type: "string", required: true },
-  report_requirements: { type: "string", required: true },
+  purpose: { type: "string" },
+  deliverable: { type: "string" },
+  completion_criteria: { type: "string" },
+  report_requirements: { type: "string" },
 }
 
 TOOLS.push(
@@ -478,6 +478,7 @@ TOOLS.push(
     parameters: {
       summary: { type: "string", required: true },
       final_ref: { type: "string", required: true, description: "Reference of the final report publication, for example pub/P-004 or pub/P-004#report." },
+      export_to: { type: "string", description: "Optional relative project path (e.g. answer.md) to atomically export final_ref with SHA-256 verification without recopying." },
       draft_id: { type: "string" },
       outcome: { type: "string", enum: ["answered", "partial", "unresolved"] },
       gaps: { type: "array", items: { type: "string" } },
@@ -498,8 +499,15 @@ TOOLS.push(
     engine: "delegate",
     writes: true,
     description:
-      "Start one bounded read-only specialist in the current node and wait for its report. By default it reads your workspace and the research records; with context_mode blind it sees only its assigned inputs. It cannot run commands, change files or research records, or delegate further. The report is archived in the ledger; judge it on its evidence.",
-    parameters: SPECIALIST_TASK,
+      "Run one read-only specialist (supply label + question) or a parallel batch (supply tasks[]) and wait for reports. Use context_mode='blind' for independent input-only review. Archived reports are readable via report_ref (spec/<task_id>).",
+    parameters: {
+      ...SPECIALIST_TASK,
+      tasks: {
+        type: "array",
+        description: "Optional parallel batch of specialist tasks (each with label, question, and optional fields above).",
+        items: { type: "object", additionalProperties: true, properties: {} },
+      },
+    },
     fields: same,
   },
   {
@@ -554,7 +562,7 @@ const DEFAULT_QUERY_DESCRIPTION =
   "Read research state, collections (nodes, publications, knowledge, checkpoints, specialists, review_obligations, review_events, impacts, hints), or fixed refs (pub/P-NNN#item, spec/<task_id>, knowledge/K-NNN@rev, S-NNN). Use offset/limit to page long refs or spec/<task_id> specialist reports."
 
 const DEFAULT_PUBLISH_DESCRIPTION =
-  "Publish an immutable partial or complete stage with files (source_path) or inline items. Display is optional and normalized without blocking publication."
+  "Publish an immutable partial or complete stage with file (source_path) or inline items."
 
 /**
  * Narrow exposed tool schemas to the active project mode so inactive
@@ -584,4 +592,6 @@ export function narrowModeTools(
     )
     publishTool.description = DEFAULT_PUBLISH_DESCRIPTION
   }
+  // research_delegate supports both single tasks and tasks[] batches; hide the duplicate batch schema from models.
+  delete tools.research_delegate_batch
 }

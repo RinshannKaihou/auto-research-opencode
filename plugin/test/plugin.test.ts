@@ -4142,7 +4142,7 @@ test('exploration chooses one durable probe through the ordinary node scheduler'
   expect(contextText(context)).toContain('exploration')
   expect(Object.keys(context.tools)).toContain('research_decide')
   expect(Object.keys(context.tools)).toContain('research_prepare_conclusion')
-  expect(Object.keys((context.tools.research_conclude.input as any).properties).sort()).toEqual(['draft_id','final_ref','summary'])
+  expect(Object.keys((context.tools.research_conclude.input as any).properties).sort()).toEqual(['draft_id','export_to','final_ref','summary'])
   expect((context.tools.research_conclude.input as any).required).toContain('draft_id')
   await host.call('research_wait','ses_main',{task_ids:[decision.work.task_id]})
   host.turn.end('ses_main')
@@ -4331,7 +4331,7 @@ test('evidence conclusion requires the actual draft pages in the model request',
   await until(async () => (await host.call('research_query','ses_main',{collection:'usage'})).items
     .some((item:any)=>item.source_key==='step:ses_main:legacy-preview'),'legacy context step')
   await host.hooks.get('context')!(legacy)
-  expect(Object.keys((legacy.tools.research_conclude.input as any).properties).sort()).toEqual(['final_ref','gaps','outcome','review','summary'])
+  expect(Object.keys((legacy.tools.research_conclude.input as any).properties).sort()).toEqual(['export_to','final_ref','gaps','outcome','review','summary'])
   expect((legacy.tools.research_conclude.input as any).required).toContain('review')
   await host.command('conclusion-contract','ses_main',{contract:'evidence-v1'})
   const source = await host.call('research_publish','ses_main',{status:'complete',summary:'measurement',gaps:[],
@@ -6849,6 +6849,7 @@ test('orchestrator autonomously enables exploration in auto mode and respects us
   expect((activeReq.tools.research_exploration.input as any).properties.action.enum).toEqual(['ask'])
   expect(Object.keys((activeReq.tools.research_conclude.input as any).properties).sort()).toEqual([
     'draft_id',
+    'export_to',
     'final_ref',
     'summary',
   ])
