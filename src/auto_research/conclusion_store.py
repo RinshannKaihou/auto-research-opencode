@@ -156,6 +156,7 @@ class ConclusionStore:
             if not isinstance(fields, dict):
                 raise ValidationError("conclusion fields must be an object")
             evidence = None
+            unresolved_summary = None
             export_to = fields.get('export_to')
             if evidence_contract:
                 if db.execute("SELECT 1 FROM workflow_intents WHERE kind='exploration_work' AND state IN ('pending','waiting_budget') "
@@ -191,6 +192,61 @@ class ConclusionStore:
                 self._conclusion_reference(db, final_ref, final=True)
                 for ref in review['refs']:
                     self._conclusion_reference(db, ref)
+                if db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+                    from .review_lifecycle import extract_challenge_specialist_id, unresolved_challenges
+                    all_challenges = unresolved_challenges(db)
+                    if all_challenges:
+                        parsed_check = frozen_refs.parse(final_ref)
+                        pub_id = parsed_check.get('publication_id')
+                        pub_prefix = f"pub/{pub_id}" if pub_id else None
+                        pinned_claims = set()
+                        if pub_id:
+                            pinned_claims = {
+                                f"knowledge/{row['knowledge_id']}@{row['revision']}"
+                                for row in db.execute(
+                                    'SELECT knowledge_id, revision FROM publication_knowledge WHERE publication_id=?',
+                                    (pub_id,),
+                                )
+                            }
+                        direct_challenges = []
+                        for ch in all_challenges:
+                            target = ch['target_ref']
+                            is_direct = (
+                                target == final_ref
+                                or target in pinned_claims
+                                or (
+                                    pub_prefix is not None
+                                    and (target == pub_prefix or target.startswith(pub_prefix + '#'))
+                                )
+                            )
+                            if is_direct:
+                                direct_challenges.append(ch)
+                        if direct_challenges and outcome == 'answered' and status == 'reviewed':
+                            sample = ', '.join(
+                                f"{row['target_ref']} (review_event={row['event_id']})"
+                                for row in direct_challenges[:3]
+                            )
+                            raise ValidationError(
+                                f"Cannot conclude with outcome='answered' and review.status='reviewed' while "
+                                f"unresolved review challenges directly target final_ref ({sample}). "
+                                f"Dispose of each challenge with research_dispose, downgrade review.status='partial' "
+                                f"with limitations, or downgrade outcome='partial' with gaps."
+                            )
+                        unresolved_summary = []
+                        for ch in all_challenges[:16]:
+                            ev_refs = json.loads(ch['evidence_refs']) if ch['evidence_refs'] else []
+                            entry = {
+                                'target_ref': ch['target_ref'],
+                                'obligation_id': ch['obligation_id'],
+                                'review_event': ch['event_id'],
+                                'review_ref': ev_refs[0] if ev_refs else None,
+                            }
+                            if ch['reason']:
+                                entry['reason'] = ch['reason'][:180]
+                            spec_id = extract_challenge_specialist_id(ch)
+                            if spec_id:
+                                entry['specialist_task_id'] = spec_id
+                            unresolved_summary.append(entry)
             export_ref = final_ref
             parsed_final = frozen_refs.parse(final_ref)
             if parsed_final.get('form') == 'publication':
@@ -244,6 +300,8 @@ class ConclusionStore:
                            (value['conclusion_id'], evidence['draft_id'], evidence['basis_digest'],
                             json.dumps(evidence, ensure_ascii=False, sort_keys=True)))
                 value['evidence'] = evidence
+            if unresolved_summary:
+                value['unresolved_challenges'] = unresolved_summary
             attempt = db.execute('SELECT * FROM attempts WHERE association_id=? AND ended_at IS NULL',
                                  (association['association_id'],)).fetchone()
             if attempt:

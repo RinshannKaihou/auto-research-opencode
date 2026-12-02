@@ -785,8 +785,8 @@ def render_context(store, db, blocks, node_id, max_chars, *, decision_refs=None,
         views[name]['details_complete'] = len(views[name]['items']) == len(model[name]) and not any(
             value['truncated_fields'] for value in views[name]['items'])
         views[name]['expand_required'] = not views[name]['details_complete']
-    for key in ('questions', 'conclusion', 'frozen_context', 'specialist_task', 'method_guidance', 'recent_node_notes'):
-        if block_map[key] is not None:
+    for key in ('questions', 'conclusion', 'frozen_context', 'specialist_task', 'method_guidance', 'recent_node_notes', 'node_specialists'):
+        if block_map.get(key) is not None:
             views[key] = block_map[key]
             if len(body()) > max_chars:
                 del views[key]

@@ -2129,6 +2129,39 @@ class MemoryStore:
                         budget_snapshot['deliverable_ref'] = deliverable_ref
         if budget_snapshot is not None:
             blocks.append(('budget_snapshot', budget_snapshot))
+        node_specialists = None
+        if is_node_core and node_id and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+            spec_rows = list(
+                db.execute(
+                    "SELECT task_id, label, context_mode, state, inputs FROM specialist_tasks "
+                    "WHERE node_id=? AND state IN ('completed','incomplete','failed','cancelled') "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 6",
+                    (node_id,),
+                )
+            )
+            if spec_rows:
+                entries = []
+                for srow in spec_rows:
+                    try:
+                        raw_inputs = json.loads(srow["inputs"] or "[]")
+                    except ValueError:
+                        raw_inputs = []
+                    entry = {
+                        "ref": f"spec/{srow['task_id']}",
+                        "label": (srow["label"] or "")[:64],
+                        "mode": srow["context_mode"] or "research",
+                        "state": srow["state"],
+                        "inputs": [str(item)[:64] for item in raw_inputs[:3]],
+                    }
+                    if len(raw_inputs) > 3:
+                        entry["inputs_omitted"] = len(raw_inputs) - 3
+                    if entries and len(_encoded(entries + [entry])) > 800:
+                        break
+                    entries.append(entry)
+                if entries:
+                    node_specialists = entries
+        if node_specialists is not None:
+            blocks.append(("node_specialists", node_specialists))
         if policy == "memory-r1-v1":
             from .context_policy import render_context
             if decision_refs is not None and not isinstance(decision_refs, list):
@@ -2236,6 +2269,7 @@ class MemoryStore:
                     "frozen_context": 1600,
                     "checkpoint": CHECKPOINT_CONTEXT_CHARS,
                     "review_challenges": 1600,
+                    "node_specialists": 850,
                 }.get(name, 1000),
             )
             if allowance < 100:
