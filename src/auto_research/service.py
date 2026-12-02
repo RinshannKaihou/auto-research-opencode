@@ -1145,31 +1145,21 @@ class NativeService:
                     if not spec_mref and cursor_obj and isinstance(cursor_obj.get('material_ref'), str):
                         spec_mref = frozen_refs.canonicalize_ref(cursor_obj['material_ref'], for_material=True)
                     if isinstance(spec_mref, str) and spec_mref.startswith('spec/'):
-                        eff_offset = (
-                            cursor_obj.get('offset')
-                            if cursor_obj and cursor_obj.get('offset') is not None
-                            else request.get('offset', 0)
-                        )
-                        value = self._read_specialist_report(
+                        self._authorize_specialist_report(
                             store,
-                            root,
                             spec_mref,
                             session_id=session_id,
                             role=role,
                             specialist_row=specialist_row,
-                            offset=eff_offset,
-                            limit=request.get('limit', 8192),
-                            expected_digest=request.get('expected_digest'),
                         )
-                    else:
-                        ev_kwargs = {
-                            key: request[key]
-                            for key in ('refs', 'include_materials', 'draft_id', 'snapshot_id', 'cursor', 'limit', 'offset', 'scope_id')
-                            if key in request
-                        }
-                        if req_mref is not None:
-                            ev_kwargs['material_ref'] = req_mref
-                        value = self.evidence.page(store, host=host_id, session=session_id, **ev_kwargs)
+                    ev_kwargs = {
+                        key: request[key]
+                        for key in ('refs', 'include_materials', 'draft_id', 'snapshot_id', 'cursor', 'limit', 'offset', 'scope_id')
+                        if key in request
+                    }
+                    if req_mref is not None:
+                        ev_kwargs['material_ref'] = req_mref
+                    value = self.evidence.page(store, host=host_id, session=session_id, **ev_kwargs)
                 elif req_collection in {'exploration_scopes', 'exploration_routes', 'exploration_decisions', 'exploration_results', 'exploration_intents', 'exploration_inbox'}:
                     value = store.exploration_page(req_collection, **{key: request[key] for key in
                         ('cursor', 'limit', 'ref', 'scope_id') if key in request})
@@ -1936,18 +1926,14 @@ class NativeService:
                 'replayed': store.last_replayed if store else None,
                 **({'invocation_context':invocation} if invocation else {})}
 
-    def _read_specialist_report(
+    def _authorize_specialist_report(
         self,
         store,
-        root: Path,
         ref: str,
         *,
         session_id: str,
         role: dict | None,
         specialist_row,
-        offset=0,
-        limit=8192,
-        expected_digest=None,
     ) -> dict:
         if specialist_row is not None or (role and role.get("role") == "specialist"):
             raise ValueError("Specialists may not read archived specialist reports")
@@ -1969,6 +1955,30 @@ class NativeService:
                 raise ValueError(
                     "Only the delegating parent session or project main may read this specialist report"
                 )
+            return dict(task)
+
+    def _read_specialist_report(
+        self,
+        store,
+        root: Path,
+        ref: str,
+        *,
+        session_id: str,
+        role: dict | None,
+        specialist_row,
+        offset=0,
+        limit=8192,
+        expected_digest=None,
+    ) -> dict:
+        task = self._authorize_specialist_report(
+            store,
+            ref,
+            session_id=session_id,
+            role=role,
+            specialist_row=specialist_row,
+        )
+        task_id = task["task_id"]
+        with store._read() as db:
             resolution, source = frozen_refs.open(db, root, ref)
         if resolution["outcome"] == "not_found":
             raise NotFoundError(resolution["message"])

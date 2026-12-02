@@ -592,7 +592,7 @@ export function narrowModeTools(
 ): void {
   const isMain = opts.role === "main"
   const queryTool = tools.research_query
-  if (queryTool && (!isMain || (!opts.explorationActive && !opts.evidenceContract))) {
+  if (queryTool && (opts.role === "specialist" || (!opts.explorationActive && !opts.evidenceContract))) {
     const spec = TOOLS.find((t) => t.name === "research_query")!.parameters
     queryTool.input = parameters(
       Object.fromEntries(DEFAULT_QUERY_KEYS.map((key) => [key, spec[key]])),
