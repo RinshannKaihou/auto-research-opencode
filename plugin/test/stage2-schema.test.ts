@@ -49,4 +49,18 @@ describe("Stage 2 PR-2.1 mode-scoped schema narrowing", () => {
     expect(mainFull.research_publish.input.properties.draft_id).toBeDefined()
     expect(mainFull.research_publish.input.properties.report_item_id).toBeDefined()
   })
+
+  test("PR-2.2 removes checkpoint.base, revise preset flags, and adds record status enum", () => {
+    const mainDefault = buildRoleMap("main", { explorationActive: false, evidenceContract: false })
+    expect(mainDefault.research_checkpoint.input.properties.base).toBeUndefined()
+    expect(mainDefault.research_revise.input.properties.preset).toBeUndefined()
+    expect(mainDefault.research_revise.input.properties.preserve_sources).toBeUndefined()
+    expect(mainDefault.research_revise.input.properties.no_new_evidence).toBeUndefined()
+    expect(mainDefault.research_revise.input.properties.invalidates).toBeDefined()
+    expect(mainDefault.research_record.input.properties.status.enum).toEqual([
+      "proposed", "working", "disputed", "superseded", "retracted",
+    ])
+    expect(mainDefault.research_relate.input.required).not.toContain("label")
+    expect(toolBytes("research_revise", mainDefault.research_revise)).toBeLessThan(1100)
+  })
 })

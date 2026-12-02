@@ -1093,18 +1093,39 @@ NARROW_PROTOCOL_HINT = (
 )
 
 
+_RELATION_TYPO_MAP = {
+    "complement": "complements",
+    "answer": "answers",
+    "challenge": "challenges",
+    "supersede": "supersedes",
+    "ground": "grounded_in",
+    "grounded": "grounded_in",
+    "motivate": "motivated_by",
+    "motivated": "motivated_by",
+}
+
+
+def canonical_relation_label(label: object) -> object:
+    if isinstance(label, str):
+        key = label.strip()
+        return _RELATION_TYPO_MAP.get(key, key)
+    return label
+
+
 def normalise_relations(relations: object, version_ref: str | None = None) -> list[dict]:
     """Shape check for ``relations[]``. Targets must be exact versions."""
     if relations in (None, []):
         return []
     if not isinstance(relations, list):
         raise ValidationError("relations must be a list of {type, target} objects")
+    from . import frozen_refs
+
     normalised: list[dict] = []
     for item in relations:
         if not isinstance(item, dict):
             raise ValidationError("relations entries must be objects")
-        kind = item.get("type")
-        target = item.get("target")
+        kind = canonical_relation_label(item.get("type"))
+        target = frozen_refs.canonicalize_ref(item.get("target"))
         if kind not in RESERVED_LABELS:
             raise ValidationError(f"relation type must be one of {', '.join(RESERVED_LABELS)}")
         if not is_knowledge_ref(target):

@@ -58,7 +58,7 @@ export const TOOLS: ToolDefinition[] = [
     method: "propose",
     writes: true,
     description:
-      "Atomically propose a node as an independent root with root_reason or a derived node with typed predecessors and fixed input_refs. A real predecessor must be declared; a handoff error does not make the successor a root. depends_on controls scheduling; branches_from and revises are scientific lineage only and may have empty input_refs; depends_on requires material inputs.",
+      "Propose a research node. Omit predecessors for an independent root node; supply predecessors to declare lineage (depends_on schedules and requires input_refs; branches_from/revises are lineage-only). inputs are derived from predecessor input_refs automatically.",
     parameters: {
       question: { type: "string", required: true },
       why_now: { type: "string", required: true },
@@ -83,7 +83,7 @@ export const TOOLS: ToolDefinition[] = [
         },
       },
     },
-    fields: same,
+    fields: (args) => ({ ...args, contract_version: "r2-v2" }),
   },
   {
     name: "research_consume",
@@ -230,11 +230,11 @@ export const TOOLS: ToolDefinition[] = [
     method: "relate",
     writes: true,
     description:
-      "Record a typed relation. Node source is the successor; a target publication identifies its predecessor and material. depends_on requires material inputs and cannot change dispatched nodes. Knowledge grounded_in/motivated_by/answers/supersedes/complements/challenges creates a new revision using explicit revision scope fields. reviews requires obligation_id, result and complete; it closes only that review task, never scientific risk.",
+      "Record a typed relation between nodes, knowledge, or reviews. For knowledge links (grounded_in/motivated_by/answers/supersedes/complements/challenges), revision metadata is inferred automatically unless overridden. For reviews (defaults when obligation_id+result are given), cite a separate frozen report (pub/P-NNN#item or spec/<task_id>).",
     parameters: {
       source_ref: { type: "string", required: true },
       target_ref: { type: "string", required: true },
-      label: { type: "string", required: true },
+      label: { type: "string" },
       note: { type: "string", required: true },
       input_refs:{type:'array',items:{type:'string'}},revision:{type:'object',additionalProperties:true,properties:{}},
       obligation_id:{type:'string'},change_id:{type:'string'},result:{type:'string',enum:['supports','challenges','inconclusive']},
@@ -242,7 +242,7 @@ export const TOOLS: ToolDefinition[] = [
       review_type:{type:'string',enum:['citation_scope','semantic_inference','recompute','reimplementation','adversarial_test']},
       specialist_task_id:{type:'string'},limitations:{type:'array',items:{type:'string'}},
     },
-    fields: args => ({...args,contract_version:'r2-v1'}),
+    fields: args => ({...args, contract_version:'r2-v2'}),
   },
   {
     name: "research_close_node",
@@ -266,21 +266,44 @@ export const TOOLS: ToolDefinition[] = [
 ]
 
 const memory = TOOLS.find(tool => tool.name === 'research_memory')!
-function narrow(action:string, description:string, keys:string[], required:string[], extra:Record<string,Spec> = {}): ToolDefinition {
+function narrow(
+  action:string,
+  description:string,
+  keys:string[],
+  required:string[],
+  extra:Record<string,Spec> = {},
+  contractVersion:string = 'r2-v1',
+  transform?: (args: Record<string, unknown>) => Record<string, unknown>,
+): ToolDefinition {
   const parameters = Object.fromEntries(keys.map(key => [key,{...memory.parameters[key],required:required.includes(key)}]))
-  return {name:`research_${action}`,roles:BOTH,method:'memory_write',writes:true,description,
-    parameters:{...parameters,...extra},fields: args => ({action,fields:args,contract_version:'r2-v1'})}
+  return {
+    name:`research_${action}`,roles:BOTH,method:'memory_write',writes:true,description,
+    parameters:{...parameters,...extra},
+    fields: args => ({action, fields: transform ? transform(args) : args, contract_version: contractVersion}),
+  }
 }
+const SLIM_STATUS: Spec = { type: 'string', enum: ['proposed', 'working', 'disputed', 'superseded', 'retracted'] }
+const SLIM_EXECUTION_REFS: Spec = { type: 'array', items: { type: 'string' } }
 TOOLS.push(
-  narrow('record','Record sourced knowledge. Claims, observations and lessons require evidence_refs. Placement defaults to the current node; explicitly choose project visibility for project knowledge. Scope/conditions describe scientific applicability.',
-    ['kind','statement','node_id','visibility','status','scope','conditions','evidence_refs','dependencies','motivated_by','relations','execution_refs','checks'],['kind','statement']),
-  narrow('revise','Revise an exact knowledge version. editorial changes wording/author only; correct_previous corrects only this version; custom requires explicit change_kind and affected scope. preserve_sources and no_new_evidence together retain old sources only when evidence/support/checks are unchanged. Omitted execution_refs otherwise stay empty. Returned field_checks compare declared fields, not scientific truth.',
-    ['ref','changes','reason','change_kind','affected_scope_mode','affected_scope','relations','execution_refs'],['ref','changes','reason'],{
-      preset:{type:'string',required:true,enum:['editorial','correct_previous','custom']},
-      preserve_sources:{type:'boolean'},no_new_evidence:{type:'boolean'},
+  narrow('record','Record sourced knowledge. Claims, observations and lessons require evidence_refs. Placement defaults to current node; use visibility="project" for project knowledge.',
+    ['kind','statement','node_id','visibility','scope','conditions','evidence_refs','dependencies','motivated_by','relations','checks'],['kind','statement'],{
+      status: SLIM_STATUS,
+      execution_refs: SLIM_EXECUTION_REFS,
+    },'r2-v2'),
+  narrow('revise','Revise a knowledge entry. The host infers change_kind (retract/correct/narrow/reword) and invalidated scope from changes unless specified, and automatically preserves unchanged execution_refs.',
+    ['ref','changes','reason','change_kind','relations'],['ref','changes','reason'],{
+      invalidates:{type:'array',items:{type:'string'},description:'Optional prior knowledge versions invalidated by this revision.'},
+      execution_refs: SLIM_EXECUTION_REFS,
+    },'r2-v2'),
+  narrow('checkpoint','Save current work state. The host automatically attaches the last checkpoint revision you read and only rejects on concurrent conflicts. Optional project decision_refs replace project review scope (requires scope_reason).',
+    ['state'],['state'],{decision_refs:{type:'array',items:{type:'string'}},scope_reason:{type:'string'}},'r2-v2',
+    (args) => {
+      if (typeof args.base === 'string' && !args.base.startsWith('CB-')) {
+        const { base: _dropped, ...rest } = args
+        return rest
+      }
+      return args
     }),
-  narrow('checkpoint','Save current work state using the base delivered to this model request. No current base: read research_query collection=checkpoint first. Return explicit base/next_base unchanged when needed. Project decision_refs optionally replace the project review scope; scope_reason is required for that change.',
-    ['state','base'],['state'],{decision_refs:{type:'array',items:{type:'string'}},scope_reason:{type:'string'}}),
   narrow('dispose','Dispose exactly one change_id/affected_version or one review_event/affected_version challenge. A handled challenge requires evidence_refs; revised requires replacement_ref. Task completion, scope exit and a new review never dispose a challenge.',
     ['change_id','affected_version','disposition_kind','reason','evidence_refs','replacement_ref'],['affected_version','disposition_kind','reason'],{review_event:{type:'number'}}),
   narrow('narrow_scope','Narrow a previously unknown affected scope to explicit fixed versions with a reason. This does not itself resolve scientific risk.',

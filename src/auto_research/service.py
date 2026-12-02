@@ -1522,7 +1522,7 @@ class NativeService:
             elif method == "memory_write":
                 action = request.get("action")
                 contract = request.get('contract_version','legacy')
-                if contract not in {'legacy','r2-v1'} or '_contract_version' in request.get('fields',{}):
+                if contract not in {'legacy','r2-v1','r2-v2'} or '_contract_version' in request.get('fields',{}):
                     raise ValidationError('Unsupported memory write contract')
                 fields = {
                     **request.get("fields", {}),
@@ -1531,7 +1531,7 @@ class NativeService:
                     }),
                 }
                 store._reject_asserted_at(fields)
-                if contract == 'r2-v1':
+                if contract in {'r2-v1', 'r2-v2'}:
                     fields['_contract_version'] = contract
                 if action == "record":
                     value = store.record_knowledge(
@@ -1703,6 +1703,7 @@ class NativeService:
                     request.get("root_reason"),
                     request.get("predecessors"),
                     enforce_protocol=bool(request.get("model_call")),
+                    infer_defaults=(request.get("contract_version") == "r2-v2"),
                     asserted_at=self._asserted_at(store, request, host_id, session_id),
                     control_actor=(host_id, session_id) if request.get('model_call') else None,
                 )
@@ -1759,7 +1760,7 @@ class NativeService:
                     draft_id=request.get('draft_id'), report_item_id=request.get('report_item_id'),
                 )
             elif method == "relate":
-                if request.get('contract_version') == 'r2-v1':
+                if request.get('contract_version') in {'r2-v1', 'r2-v2'}:
                     fields = {key:request[key] for key in ('source_ref','target_ref','label','note','input_refs','revision',
                         'obligation_id','change_id','result','complete','evidence_refs','contract_version',
                         'review_type','specialist_task_id','limitations') if key in request}

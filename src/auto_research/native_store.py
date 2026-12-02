@@ -82,13 +82,24 @@ from .workflow_store import WorkflowStore, DDL, migrate_schema3
 
 
 def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", strategy="continue",
-                       anchor_ref=None, question_ref=None, root_reason=None, predecessors=None, *, enforce_protocol=False):
+                       anchor_ref=None, question_ref=None, root_reason=None, predecessors=None, *,
+                       enforce_protocol=False, infer_defaults=False):
+    warnings: list[str] = []
     supplied_inputs = inputs is not None
     inputs = [] if inputs is None else inputs
     if not isinstance(inputs, list) or not all(isinstance(item, str) for item in inputs):
         raise ValidationError("inputs must be research reference strings")
+    if infer_defaults:
+        inputs = [frozen_refs.canonicalize_ref(item) for item in inputs]
+        if isinstance(anchor_ref, str):
+            anchor_ref = frozen_refs.canonicalize_ref(anchor_ref)
+        if isinstance(question_ref, str):
+            question_ref = frozen_refs.canonicalize_ref(question_ref)
     if root_reason is not None:
-        root_reason = _text(root_reason, "root_reason")
+        if isinstance(root_reason, str) and not root_reason.strip() and infer_defaults:
+            root_reason = None
+        else:
+            root_reason = _text(root_reason, "root_reason")
     predecessors = [] if predecessors is None else predecessors
     if not isinstance(predecessors, list) or not all(
         isinstance(item, dict) for item in predecessors
@@ -96,13 +107,17 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
         raise ValidationError("predecessors must be a list of declarations")
     if root_reason and predecessors:
         raise ValidationError("Choose exactly one of root_reason or predecessors")
-    if enforce_protocol and not (root_reason or predecessors):
-        raise ValidationError("Choose exactly one of root_reason or predecessors")
+    if not (root_reason or predecessors):
+        if infer_defaults:
+            root_reason = _text(why_now, "why_now")
+        elif enforce_protocol:
+            raise ValidationError("Choose exactly one of root_reason or predecessors")
     fixed_inputs: list[str] = []
     normalized_predecessors = []
     seen_dependencies = set()
     for index, predecessor in enumerate(predecessors):
-        node_id = _text(predecessor.get("node_id"), f"predecessors[{index}].node_id")
+        raw_node_id = _text(predecessor.get("node_id"), f"predecessors[{index}].node_id")
+        node_id = frozen_refs.canonicalize_ref(raw_node_id) if infer_defaults else raw_node_id
         relation_type = predecessor.get("relation_type")
         if relation_type not in {"depends_on", "branches_from", "revises"}:
             raise ValidationError("predecessor relation_type is not allowed")
@@ -118,7 +133,10 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
         if key in seen_dependencies:
             raise ValidationError("Duplicate predecessor declaration")
         seen_dependencies.add(key)
-        refs = [ref.strip() for ref in refs]
+        refs = [
+            frozen_refs.canonicalize_ref(ref.strip()) if infer_defaults else ref.strip()
+            for ref in refs
+        ]
         normalized_predecessors.append(
             {
                 "node_id": node_id,
@@ -132,12 +150,23 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
                 fixed_inputs.append(ref)
     if predecessors:
         if supplied_inputs and inputs != fixed_inputs:
-            raise ValidationError("inputs must exactly match predecessor input_refs")
+            if infer_defaults and set(inputs).issubset(set(fixed_inputs)):
+                warnings.append("inputs_normalized: derived inputs from predecessor input_refs")
+            else:
+                raise ValidationError("inputs must exactly match predecessor input_refs")
         inputs = fixed_inputs
     if strategy not in {"continue", "redirect", "anchor"}:
         raise ValidationError("strategy must be continue, redirect, or anchor")
     if strategy == "anchor" and not anchor_ref:
-        raise ValidationError("anchor strategy requires anchor_ref")
+        if infer_defaults:
+            if question_ref:
+                anchor_ref = question_ref
+                warnings.append("anchor_ref_inferred: defaulted anchor_ref from question_ref")
+            else:
+                strategy = "continue"
+                warnings.append("strategy_normalized: anchor without anchor_ref -> continue")
+        else:
+            raise ValidationError("anchor strategy requires anchor_ref")
     payload = {
         "question": _text(question, "question"),
         "why_now": _text(why_now, "why_now"),
@@ -151,6 +180,8 @@ def normalize_proposal(question, why_now, plan, inputs=None, purpose="explore", 
         "root_reason": root_reason,
         "predecessors": normalized_predecessors,
     }
+    if warnings:
+        payload["_warnings"] = warnings
 
     return payload
 
@@ -681,12 +712,15 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
         predecessors: list[dict] | None = None,
         *,
         enforce_protocol: bool = False,
+        infer_defaults: bool = False,
         asserted_at: dict | None = None,
         control_actor: tuple[str, str] | None = None,
         _db: sqlite3.Connection | None = None,
     ) -> dict:
         payload = normalize_proposal(question, why_now, plan, inputs, purpose, strategy, anchor_ref, question_ref,
-                                     root_reason, predecessors, enforce_protocol=enforce_protocol)
+                                     root_reason, predecessors, enforce_protocol=enforce_protocol,
+                                     infer_defaults=infer_defaults)
+        proposal_warnings = payload.pop("_warnings", [])
         inputs, anchor_ref, normalized_predecessors = payload['inputs'], payload['anchor_ref'], payload['predecessors']
 
         def work(db: sqlite3.Connection) -> dict:
@@ -783,6 +817,8 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
                     ),
                 )
             self._event(db, "node.proposed", value)
+            if proposal_warnings:
+                value["warnings"] = list(proposal_warnings)
             return value
 
         if _db is not None:
