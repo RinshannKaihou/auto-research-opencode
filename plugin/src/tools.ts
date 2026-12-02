@@ -90,8 +90,7 @@ export const TOOLS: ToolDefinition[] = [
     roles: ["node_core"],
     method: "consume",
     writes: true,
-    description:
-      "Record adoption before a structured citation exists. Evidence/dependency citations already derive adoption, so do not consume them again. Same attempt/ref/relation/exact use is deduplicated; different purposes remain distinct. This never rewrites proposal inputs. Only node executors use this tool.",
+    description: "Record informal adoption of source_ref before structured citation.",
     parameters: {
       source_ref: { type: "string", required: true },
       use: { type: "string", required: true },
@@ -169,7 +168,7 @@ export const TOOLS: ToolDefinition[] = [
     roles: BOTH,
     method: "note",
     writes: true,
-    description: "Record progress, conditions, gaps, or a human correction in the current research work segment.",
+    description: "Record a progress, condition, gap, or correction note.",
     parameters: {
       body: { type: "string", required: true },
       kind: { type: "string", enum: ["progress", "condition", "gap", "correction"] },
@@ -181,8 +180,7 @@ export const TOOLS: ToolDefinition[] = [
     roles: BOTH,
     method: "snapshot",
     writes: true,
-    description:
-      "Freeze selected project files or directories as a handoff snapshot. Runtime control files, credentials, and Git metadata are rejected.",
+    description: "Freeze project files/directories as a snapshot.",
     parameters: { paths: { type: "array", required: true, items: { type: "string" } } },
     fields: same,
   },
@@ -250,7 +248,7 @@ export const TOOLS: ToolDefinition[] = [
     roles: BOTH,
     method: "close_node",
     writes: true,
-    description: "Explicitly close a research node after its active work segment has ended. A successful publication is not required.",
+    description: "Close a research node after its work segment ends.",
     parameters: { node_id: { type: "string", required: true } },
     fields: same,
   },
@@ -313,7 +311,7 @@ TOOLS.push(
     ['change_id','affected_scope','reason'],['change_id','affected_scope','reason']),
 )
 TOOLS.push({name:'research_review_scope',roles:['main'],method:'review_scope_set',writes:true,
-  description:'Explicitly replace the project synthesis review scope with fixed adopted references and a reason. Empty refs clears the scope; it does not dispose scientific risks. No checkpoint is needed.',
+  description:'Replace project review scope with fixed refs and reason (empty clears).',
   parameters:{refs:{type:'array',required:true,items:{type:'string'}},reason:{type:'string',required:true}},fields:same})
 
 const EXPLORATION_WORK: Spec = {type:'object',additionalProperties:false,properties:{
@@ -406,23 +404,11 @@ TOOLS.push(
 
 /** One specialist task; the names follow the DSH plugin's research_delegate. */
 const SPECIALIST_TASK: Record<string, Spec> = {
-  label: { type: "string", description: "Short task name." },
-  question: { type: "string", description: "Question or audit task for the specialist." },
-  inputs: {
-    type: "array",
-    items: { type: "string" },
-    description: "Frozen refs (e.g. pub/P-001#report, S-001#path, spec/<task_id>).",
-  },
-  context_mode: {
-    type: "string",
-    enum: ["research", "blind"],
-    description: "research (default): workspace + records. blind: assigned pub/P-...#item inputs only via research_read_input.",
-  },
-  tool_scope: {
-    type: "array",
-    items: { type: "string", enum: ["read", "glob", "grep", "research_query", "research_read_input"] },
-    description: "Optional read-only subset (blind mode always uses research_read_input only).",
-  },
+  label: { type: "string" },
+  question: { type: "string" },
+  inputs: { type: "array", items: { type: "string" }, description: "Frozen refs (pub/P-001#item, S-001#path, spec/<id>)." },
+  context_mode: { type: "string", enum: ["research", "blind"], description: "research (default) or blind (inputs only)." },
+  tool_scope: { type: "array", items: { type: "string", enum: ["read", "glob", "grep", "research_query", "research_read_input"] } },
   node_id: { type: "string" },
   purpose: { type: "string" },
   deliverable: { type: "string" },
@@ -437,16 +423,16 @@ TOOLS.push(
     engine: "exploration",
     writes: true,
     description:
-      "Autonomously enable multi-route exploration or pause to ask the user when a choice needs human judgment. Use action='enable' before large commitments on selection/discovery choices with competing routes or when a single-path assumption fails (upgrades context to memory-r1-v1 and conclusion contract to evidence-v1, and optionally creates the initial scope). Use action='ask' only when goal ambiguity or a high-cost route/budget tradeoff genuinely requires user confirmation; in auto mode this pauses continuation until the user replies.",
+      "Enable multi-route exploration (action='enable', upgrades to memory-r1-v1 + evidence-v1) or pause to ask the user (action='ask').",
     parameters: {
       action: { type: "string", required: true, enum: ["enable", "ask"] },
-      reason: { type: "string", required: true, description: "Why multi-route exploration should be enabled now, or why user judgment is required." },
-      question: { type: "string", description: "Required when action='ask': concise question for the user." },
-      options: { type: "array", items: { type: "string" }, description: "Optional concrete options or candidate routes (at most 8) when action='ask'." },
+      reason: { type: "string", required: true },
+      question: { type: "string", description: "Required for action='ask'." },
+      options: { type: "array", items: { type: "string" }, description: "Optional choices (<=8) for action='ask'." },
       scope: {
         type: "object",
         additionalProperties: false,
-        description: "Optional initial exploration scope to create atomically when action='enable'.",
+        description: "Optional initial scope for action='enable'.",
         properties: {
           objective: { type: "string", required: true },
           task_kind: { type: "string", required: true, enum: ["delivery", "selection", "discovery"] },
@@ -465,8 +451,7 @@ TOOLS.push(
     roles: ["main"],
     engine: "dispatch",
     writes: true,
-    description:
-      "Dispatch an existing research node to its own node executor session. The engine queues the task durably and starts it when an execution slot is free. Returns the task; use research_wait to wait for it.",
+    description: "Queue and dispatch a research node; wait for it via research_wait.",
     parameters: { node_id: { type: "string", required: true } },
     fields: same,
   },
@@ -475,8 +460,7 @@ TOOLS.push(
     roles: ["main"],
     engine: "wait",
     writes: true,
-    description:
-      "Wait for your dispatched tasks. Your continuation pauses after this turn; when a listed task finishes, its result arrives as a 【Research 自动推进】 message and you continue. No polling is needed.",
+    description: "Pause until listed task_ids complete (results arrive automatically).",
     parameters: { task_ids: { type: "array", required: true, items: { type: "string" } } },
     fields: same,
   },
@@ -485,8 +469,7 @@ TOOLS.push(
     roles: ["node_core"],
     engine: "finish",
     writes: true,
-    description:
-      "End your node work segment after this turn. Use state finished when the node question is answered and stopped when you are blocked. Publish new evidence, limits and suggestions with research_publish before finishing; only a normal completion that adds no further information may reuse the last complete publication summary verbatim. A different summary is still valid and is treated as new information; the coordinator receives it together with your publications.",
+    description: "End node work (finished or stopped). Publish new findings first; summary goes to coordinator.",
     parameters: {
       state: { type: "string", required: true, enum: ["finished", "stopped"] },
       summary: { type: "string", required: true },
@@ -499,11 +482,11 @@ TOOLS.push(
     engine: "conclude",
     writes: true,
     description:
-      "End research execution after publishing a complete final report. For evidence-v1, provide draft_id and final_ref after reading the complete draft and publishing its bound report; outcome and review are derived from the draft. Legacy projects provide outcome, gaps and self-declared review. Refused while work is live.",
+      "End research after publishing final_ref (evidence-v1 uses draft_id; legacy uses outcome/gaps/review). Optional export_to atomically writes final_ref. Refused while work is live.",
     parameters: {
       summary: { type: "string", required: true },
-      final_ref: { type: "string", required: true, description: "Reference of the final report publication, for example pub/P-004 or pub/P-004#report." },
-      export_to: { type: "string", description: "Optional relative project path (e.g. answer.md) to atomically export final_ref with SHA-256 verification without recopying." },
+      final_ref: { type: "string", required: true, description: "Final report ref (e.g. pub/P-004#report)." },
+      export_to: { type: "string", description: "Relative path (e.g. answer.md) for verified atomic export." },
       draft_id: { type: "string" },
       outcome: { type: "string", enum: ["answered", "partial", "unresolved"] },
       gaps: { type: "array", items: { type: "string" } },
@@ -524,12 +507,12 @@ TOOLS.push(
     engine: "delegate",
     writes: true,
     description:
-      "Run one read-only specialist (supply label + question) or a parallel batch (supply tasks[]) and wait for reports. Use context_mode='blind' for independent input-only review. Archived reports are readable via report_ref (spec/<task_id>).",
+      "Run one specialist (label + question) or parallel batch (tasks[]). blind mode reads inputs only via research_read_input; reports archive as spec/<task_id>.",
     parameters: {
       ...SPECIALIST_TASK,
       tasks: {
         type: "array",
-        description: "Optional parallel batch of specialist tasks (each with label, question, and optional fields above).",
+        description: "Optional parallel batch of specialist tasks.",
         items: { type: "object", additionalProperties: true, properties: {} },
       },
     },
@@ -584,10 +567,10 @@ const DEFAULT_QUERY_KEYS = [
 ] as const
 
 const DEFAULT_QUERY_DESCRIPTION =
-  "Read research state, collections (nodes, publications, knowledge, checkpoints, specialists, review_obligations, review_events, impacts, hints), or fixed refs (pub/P-NNN#item, spec/<task_id>, knowledge/K-NNN@rev, S-NNN). Use offset/limit to page long refs or spec/<task_id> specialist reports."
+  "Read state, collections (nodes/publications/knowledge/checkpoints/specialists/review_obligations/review_events/impacts/hints), or refs (pub/P-NNN#item, spec/<id>, K-NNN@rev, S-NNN); page via offset/limit."
 
 const DEFAULT_PUBLISH_DESCRIPTION =
-  "Publish an immutable partial or complete stage with file (source_path) or inline items."
+  "Publish partial/complete stage with file (source_path) or inline items."
 
 /**
  * Narrow exposed tool schemas to the active project mode so inactive
@@ -616,6 +599,42 @@ export function narrowModeTools(
       ),
     )
     publishTool.description = DEFAULT_PUBLISH_DESCRIPTION
+  }
+  if (tools.research_conclude && !opts.evidenceContract) {
+    tools.research_conclude.description =
+      "End research after publishing final_ref (optional export_to atomically writes final_ref). Refused while work is live."
+  }
+  if (tools.research_exploration && !opts.explorationActive) {
+    const spec = TOOLS.find((t) => t.name === "research_exploration")!.parameters
+    tools.research_exploration.input = parameters({
+      ...spec,
+      scope: {
+        type: "object",
+        additionalProperties: true,
+        properties: {},
+        description: "Optional initial scope ({objective, task_kind, ...}) for action='enable'.",
+      },
+    })
+  }
+  if (tools.research_propose && !opts.explorationActive) {
+    const spec = TOOLS.find((t) => t.name === "research_propose")!.parameters
+    tools.research_propose.input = parameters(
+      Object.fromEntries(Object.entries(spec).filter(([key]) => key !== "inputs" && key !== "purpose")),
+    )
+  }
+  if (tools.research_relate && !opts.evidenceContract) {
+    const spec = TOOLS.find((t) => t.name === "research_relate")!.parameters
+    tools.research_relate.input = parameters(
+      Object.fromEntries(Object.entries(spec).filter(([key]) => key !== "revision" && key !== "change_id")),
+    )
+  }
+  if (tools.research_dispose) {
+    tools.research_dispose.description =
+      "Dispose one change_id or review_event challenge on affected_version (handled needs evidence_refs; revised needs replacement_ref)."
+  }
+  if (tools.research_narrow_scope) {
+    tools.research_narrow_scope.description =
+      "Narrow an unknown change_id scope to explicit fixed versions."
   }
   // research_delegate supports both single tasks and tasks[] batches; hide the duplicate batch schema from models.
   delete tools.research_delegate_batch
