@@ -2,7 +2,9 @@
 import json
 import math
 import hashlib
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 from .errors import ValidationError, BudgetError, ConflictError, ResearchControlError, ResearchExecutionUnverified
@@ -136,9 +138,39 @@ def view(store, db, host, session):
     turns = db.execute("SELECT COUNT(*) FROM runtime_budget_reservations WHERE generation=? AND kind='turn' AND owner=? AND state!='not_sent'", (gen,scope_owner)).fetchone()[0]
     unconfirmed = db.execute("SELECT COUNT(*) FROM runtime_budget_reservations WHERE generation=? AND kind='turn' AND owner=? AND state='reserved'", (gen,scope_owner)).fetchone()[0]
     nodes = db.execute('SELECT COUNT(*) FROM nodes').fetchone()[0]
-    usage = list(db.execute("SELECT amount,details FROM usage_observations WHERE json_extract(details,'$.generation')=?", (gen,)))
+    usage = list(db.execute("SELECT purpose,amount,completeness,details FROM usage_observations WHERE json_extract(details,'$.generation')=?", (gen,)))
     tokens = [r['amount'] for r in usage if r['amount'] is not None]
     costs = [json.loads(r['details'])['cost'] for r in usage if json.loads(r['details']).get('cost') is not None]
+    input_uncached = 0
+    output_gen = 0
+    cache_read = 0
+    cache_write = 0
+    compaction_tokens = 0
+    unknown_aux_count = 0
+    for r in usage:
+        d = json.loads(r['details'])
+        t = d.get('tokens')
+        if isinstance(t, dict):
+            u_in = int(t.get('input') or 0)
+            u_out = int(t.get('output') or 0) + int(t.get('reasoning') or 0)
+            c_obj = t.get('cache') if isinstance(t.get('cache'), dict) else {}
+            u_cr = int(c_obj.get('read') or 0)
+            u_cw = int(c_obj.get('write') or 0)
+            input_uncached += u_in
+            output_gen += u_out
+            cache_read += u_cr
+            cache_write += u_cw
+            if r['purpose'] == 'compaction' or d.get('source_kind') == 'compaction':
+                compaction_tokens += u_in + u_out + u_cr + u_cw
+        elif r['amount'] is None and r['purpose'] not in {'conversation', 'tool_execution'}:
+            unknown_aux_count += 1
+    remaining_wall_seconds = None
+    if stored and stored['deadline_at']:
+        try:
+            delta_s = (datetime.fromisoformat(stored['deadline_at']) - datetime.now(timezone.utc)).total_seconds()
+            remaining_wall_seconds = max(0, int(delta_s))
+        except ValueError:
+            remaining_wall_seconds = None
     expired = bool(stored and stored['deadline_at'] and timestamp() >= stored['deadline_at'])
     reason = ('wall_clock' if expired else
               'session_turns' if limits.get('max_session_turns') is not None and turns >= limits['max_session_turns'] else
@@ -147,8 +179,14 @@ def view(store, db, host, session):
     return {'generation':gen,'scope_owner':scope_owner,'limits':limits,'turns':turns,'total_nodes':nodes,
             'turns_accounting':'reserved autonomous requests; uncertain dispatch is not refunded',
             'unconfirmed_reservations':unconfirmed,
-            'deadline_at':stored['deadline_at'] if stored else None, 'expired':expired,'reason':reason,
+            'deadline_at':stored['deadline_at'] if stored else None, 'remaining_wall_seconds':remaining_wall_seconds,
+            'expired':expired,'reason':reason,
             'tokens_observed':sum(tokens) if tokens else None,'cost_observed':sum(costs) if costs else None,
+            'usage_breakdown':{
+                'input_uncached':input_uncached,'output_gen':output_gen,
+                'cache_read':cache_read,'cache_write':cache_write,
+                'compaction_tokens':compaction_tokens,'unknown_aux_count':unknown_aux_count,
+            },
             'usage_coverage':'observed_subset','scope':'plugin autonomous dispatch; external processes unmetered',
             'exploration': exploration_budget_view(store, db),
             'run_state':row['state'] if row else None}
@@ -1481,6 +1519,47 @@ class RuntimeStore:
             payload['message_id'] = message_id
         return self._mutate('runtime.reserve',payload,operation,work)
 
+    def _best_deliverable(self, db):
+        from .publication_display import DISPLAY_ID, DISPLAY_KIND
+        for target_status in ('complete', 'partial'):
+            pubs = list(db.execute(
+                "SELECT publication_id,status,node_id,summary,created_at FROM publications "
+                "WHERE status=? ORDER BY rowid DESC LIMIT 20",
+                (target_status,),
+            ))
+            for pub in pubs:
+                items = list(db.execute(
+                    "SELECT item_id,kind,object_version,object_kind,source_path,content "
+                    "FROM publication_items WHERE publication_id=? ORDER BY rowid DESC",
+                    (pub['publication_id'],),
+                ))
+                primary_id = None
+                for item in items:
+                    if item['item_id'] == DISPLAY_ID and item['kind'] == DISPLAY_KIND:
+                        try:
+                            primary_id = json.loads(item['content']).get('primary_item_id')
+                        except ValueError:
+                            primary_id = None
+                file_items = [
+                    item for item in items
+                    if item['item_id'] != DISPLAY_ID and item['kind'] != DISPLAY_KIND
+                    and item['object_kind'] == 'file' and item['object_version']
+                ]
+                if not file_items:
+                    continue
+                chosen = next((i for i in file_items if i['item_id'] == primary_id), file_items[0])
+                return {
+                    'ref': f"pub/{pub['publication_id']}#{chosen['item_id']}",
+                    'publication_id': pub['publication_id'],
+                    'item_id': chosen['item_id'],
+                    'status': pub['status'],
+                    'node_id': pub['node_id'],
+                    'sha256': chosen['object_version'],
+                    'source_path': chosen['source_path'],
+                    'created_at': pub['created_at'],
+                }
+        return None
+
     def runtime_budget_stop(self, host, session, operation):
         def work(db):
             state = view(self,db,host,session)
@@ -1503,8 +1582,61 @@ class RuntimeStore:
                 outcome = 'cancelled' if task['state'] == 'queued' else 'unverified'
                 self.exploration_record_result(db, task['node_id'], f"task:{task['task_id']}:{outcome}",
                     outcome, None, {'task_id': task['task_id'], 'reason': 'budget_exhausted'})
-            self._event(db,'runtime.budget_exhausted',state)
-            return {'stopped':True,**state}
+            best = self._best_deliverable(db)
+            unresolved = []
+            if db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+                from .review_lifecycle import extract_challenge_specialist_id, unresolved_challenges
+                for ch in unresolved_challenges(db):
+                    refs = json.loads(ch['evidence_refs'])
+                    entry = {
+                        'target_ref': ch['target_ref'],
+                        'obligation_id': ch['obligation_id'],
+                        'review_event': ch['event_id'],
+                        'review_ref': refs[0] if refs else None,
+                        'reason': ch['reason'],
+                    }
+                    spec_id = extract_challenge_specialist_id(ch)
+                    if spec_id:
+                        entry['specialist_task_id'] = spec_id
+                    unresolved.append(entry)
+            exported_path = None
+            export_error = None
+            export_target = self._project(db)['config'].get('timeout_export_path')
+            if best and isinstance(export_target, str) and export_target.strip():
+                try:
+                    from . import artifact_ops
+                    exported = artifact_ops.export_frozen_file(
+                        db, self.root, self.root, best['ref'], export_target.strip(), overwrite=False
+                    )
+                    exported_path = exported['target_path']
+                except Exception as exc:
+                    export_error = str(exc)
+            timeout_delivery = {
+                'status': 'timeout' if (state.get('reason') or 'wall_clock') == 'wall_clock' else 'budget_exhausted',
+                'formal_concluded': False,
+                'stop_reason': state.get('reason') or 'wall_clock',
+                'generation': state['generation'],
+                'recorded_at': timestamp(),
+                'best_deliverable_ref': best['ref'] if best else None,
+                'best_deliverable_sha256': best['sha256'] if best else None,
+                'best_deliverable_status': best['status'] if best else None,
+                'exported_path': exported_path,
+                **({'export_error': export_error} if export_error else {}),
+                'unresolved_challenges': unresolved,
+                'incomplete_tasks': [
+                    {'task_id': t['task_id'], 'node_id': t['node_id'], 'prior_state': t['state']}
+                    for t in affected_tasks
+                ],
+            }
+            try:
+                manifest_path = Path(self.meta) / 'timeout_delivery.json'
+                tmp_path = Path(self.meta) / f'.timeout_delivery.{uuid4().hex}.tmp'
+                tmp_path.write_text(json.dumps(timeout_delivery, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+                os.replace(tmp_path, manifest_path)
+            except OSError:
+                pass
+            self._event(db,'runtime.budget_exhausted',{**state, 'timeout_delivery': timeout_delivery})
+            return {'stopped':True,'timeout_delivery':timeout_delivery,**state}
         return self._mutate('runtime.budget_stop',dict(host=host,session=session),operation,work)
 
     def runtime_turn_finished(self, host, session, turn, operation, source_snapshot=None):

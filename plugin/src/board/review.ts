@@ -57,17 +57,28 @@ export function reviewCard(item: any, source?: any): ReviewCard {
     if (!seen.has(ref)) { card.links.push({ ref, label, file, path }); seen.add(ref) }
   }
   if (item.obligation_id) {
-    card.title = STATES[item.state] ?? item.state
+    const scopeStatus: string = item.scope_status ?? (item.state === 'out_of_scope' ? 'out_of_scope' : 'in_scope')
+    const reviewStatus: string = item.review_status ?? item.state
+    const scopeLabel = scopeStatus === 'out_of_scope' ? '已离开范围（风险保留）' : '当前范围内'
+    const reviewLabel = STATES[reviewStatus] ?? reviewStatus
+    card.title = scopeStatus === 'out_of_scope' && reviewStatus !== 'out_of_scope'
+      ? `${reviewLabel} · 已离开范围`
+      : (STATES[item.state] ?? item.state)
     card.summary = `${item.target_ref}${item.change_id ? ` · ${item.change_id}` : ''}`
     card.relevance = `${item.scope_owner} · generation ${item.generation}`
-    card.sections.push({title:'任务与风险',lines:[`任务：${card.title}`,`科学审阅覆盖：尚未评估`,
+    card.sections.push({title:'任务与风险',lines:[
+      `作用域：${scopeLabel}`,
+      `审阅状态：${reviewLabel}`,
+      `任务：${STATES[item.state] ?? item.state}`,
+      `科学审阅覆盖：尚未评估`,
       item.risk_disposition ? `风险处置：${({unresolved:'尚未解决',resolved:'已记录处置',not_assessed:'尚未评估'} as Record<string,string>)[item.risk_disposition] ?? item.risk_disposition}` : '任务完成不表示风险已解决。',
       ...(item.risk?.needs_action ? ['知识仍需处置。'] : [])]})
     link(item.target_ref,'查看精确目标')
     for (const event of item.events ?? []) {
       card.sections.push({title:event.action,lines:[event.reason,`证据 ${event.evidence_refs.length} 项`,
-        ...(event.scope_snapshot.result ? [`结果：${event.scope_snapshot.result}`] : [])]})
-      for (const ref of event.evidence_refs) link(ref,'查看审阅证据',ref.startsWith('pub/') || ref.startsWith('S-'))
+        ...(event.scope_snapshot.result ? [`结果：${event.scope_snapshot.result}`] : []),
+        ...(event.scope_snapshot.specialist_task_id ? [`专家任务：${event.scope_snapshot.specialist_task_id}`] : [])]})
+      for (const ref of event.evidence_refs) link(ref,'查看审阅证据',ref.startsWith('pub/') || ref.startsWith('S-') || ref.startsWith('spec/'))
     }
     return card
   }

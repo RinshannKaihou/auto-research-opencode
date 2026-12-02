@@ -283,6 +283,28 @@ def reconcile(store, db, operation):
                   {'previous_state': row['state']}, operation, actor)
 
 
+def _derived_review_status(row, events: list[dict]) -> tuple[str, str]:
+    state = row['state']
+    if state != 'out_of_scope':
+        return 'in_scope', state
+    for item in reversed(events):
+        if item.get('action') == 'out_of_scope':
+            prev = (item.get('scope_snapshot') or {}).get('previous_state')
+            if isinstance(prev, str) and prev and prev != 'out_of_scope':
+                return 'out_of_scope', prev
+    for item in reversed(events):
+        action = item.get('action')
+        if action in {'completed', 'accept_previous'}:
+            return 'out_of_scope', 'completed'
+        if action == 'waive':
+            return 'out_of_scope', 'waived'
+        if action == 'start':
+            return 'out_of_scope', 'running'
+        if action in {'reopen', 'promoted', 'reentered'}:
+            return 'out_of_scope', 'pending'
+    return 'out_of_scope', 'pending'
+
+
 def read_row(db, row):
     value = dict(row)
     value['coverage'] = 'not_assessed'
@@ -292,6 +314,9 @@ def read_row(db, row):
         for key in ('evidence_refs', 'scope_snapshot', 'actor'):
             item[key] = json.loads(item[key])
         value['events'].append(item)
+    scope_status, review_status = _derived_review_status(row, value['events'])
+    value['scope_status'] = scope_status
+    value['review_status'] = review_status
     if row['change_id']:
         disposition = epistemic.current_disposition(db, row['change_id'], row['target_ref'])
         value['risk_disposition'] = disposition['kind'] if disposition else 'unresolved'
@@ -303,9 +328,43 @@ def read_row(db, row):
     return value
 
 
+def extract_challenge_specialist_id(row) -> str | None:
+    keys = row.keys() if hasattr(row, 'keys') else ()
+    if 'assessment_identity' in keys and row['assessment_identity']:
+        try:
+            identity = json.loads(row['assessment_identity'])
+            if isinstance(identity, dict) and identity.get('specialist_task_id'):
+                return identity['specialist_task_id']
+        except ValueError:
+            pass
+    if 'scope_snapshot' in keys and row['scope_snapshot']:
+        try:
+            snap = json.loads(row['scope_snapshot'])
+            if isinstance(snap, dict) and snap.get('specialist_task_id'):
+                return snap['specialist_task_id']
+        except ValueError:
+            pass
+    try:
+        refs = json.loads(row['evidence_refs'])
+    except (ValueError, TypeError, KeyError):
+        refs = []
+    for ref in refs:
+        parsed = frozen_refs.parse(ref)
+        if parsed.get('specialist_task_id'):
+            return parsed['specialist_task_id']
+    return None
+
+
 def unresolved_challenges(db, *, relevant_refs=None, limit=None):
-    query = '''SELECT o.target_ref,o.obligation_id,o.generation,e.event_id,e.evidence_refs
-        FROM review_obligations o JOIN review_lifecycle_events e USING(obligation_id)
+    has_assessments = db.execute('PRAGMA user_version').fetchone()[0] >= 14
+    select_cols = (
+        'o.target_ref,o.obligation_id,o.generation,e.event_id,e.evidence_refs,e.reason,e.scope_snapshot,a.identity AS assessment_identity'
+        if has_assessments
+        else 'o.target_ref,o.obligation_id,o.generation,e.event_id,e.evidence_refs,e.reason,e.scope_snapshot,NULL AS assessment_identity'
+    )
+    join_assessments = ' LEFT JOIN review_assessments a ON a.event_id=e.event_id ' if has_assessments else ' '
+    query = f'''SELECT {select_cols}
+        FROM review_obligations o JOIN review_lifecycle_events e USING(obligation_id){join_assessments}
         WHERE e.action IN ('completed','report_partial')
         AND json_extract(e.scope_snapshot,'$.result')='challenges'
         AND COALESCE((SELECT json_extract(d.scope_snapshot,'$.kind')
@@ -333,12 +392,27 @@ def summary(db, node_id=None):
     if db.execute('PRAGMA user_version').fetchone()[0]<11:
         return {'available':False,'semantics':'legacy_candidates_only','pending_total':0,
                 'expand':{'collection':'review_todos'}}
-    count = db.execute("SELECT COUNT(*) FROM review_obligations WHERE generation=? AND scope_owner=? AND state IN ('pending','running')",(generation(db),owner)).fetchone()[0]
+    gen = generation(db)
+    count = db.execute("SELECT COUNT(*) FROM review_obligations WHERE generation=? AND scope_owner=? AND state IN ('pending','running')",(gen,owner)).fetchone()[0]
+    completed_total = db.execute("SELECT COUNT(*) FROM review_obligations WHERE generation=? AND scope_owner=? AND state='completed'",(gen,owner)).fetchone()[0]
+    out_rows = list(db.execute("SELECT * FROM review_obligations WHERE generation=? AND scope_owner=? AND state='out_of_scope'",(gen,owner)))
+    out_of_scope_completed = 0
+    for r in out_rows:
+        evts = [
+            {**dict(raw), 'scope_snapshot': json.loads(raw['scope_snapshot'])}
+            for raw in db.execute('SELECT action,scope_snapshot FROM review_lifecycle_events WHERE obligation_id=? ORDER BY event_id', (r['obligation_id'],))
+        ]
+        if _derived_review_status(r, evts)[1] == 'completed':
+            out_of_scope_completed += 1
+    unresolved_total = len(unresolved_challenges(db))
     candidates = db.execute('SELECT COUNT(*) FROM review_candidates WHERE (? IS NULL OR node_id=?)',(node_id,node_id)).fetchone()[0]
     config=json.loads(db.execute('SELECT config FROM project LIMIT 1').fetchone()[0])
     declared=config.get('r2_review_scope')
-    return {'available':True,'pending_total':count,'candidate_total':candidates,
-            'scope_status':'derived' if node_id else 'declared' if declared and declared['generation']==generation(db) else 'unknown',
+    return {'available':True,'pending_total':count,'completed_total':completed_total,
+            'out_of_scope_completed_total':out_of_scope_completed,
+            'unresolved_challenge_total':unresolved_total,
+            'candidate_total':candidates,
+            'scope_status':'derived' if node_id else 'declared' if declared and declared['generation']==gen else 'unknown',
             'semantics':'task_completion_is_not_risk_resolution',
             'expand':{'collection':'review_obligations','scope_owner':owner}}
 
@@ -488,8 +562,13 @@ class ReviewStore:
             if result not in {'supports','challenges','inconclusive'} or type(complete) is not bool:
                 raise ValidationError('Review result and complete must be explicit')
             parsed = frozen_refs.parse(report)
-            table,column,key = ('publications','publication_id',parsed['publication_id']) if parsed.get('publication_id') else ('snapshots','snapshot_id',parsed.get('snapshot_id'))
-            created = db.execute(f'SELECT created_at FROM {table} WHERE {column}=?',(key,)).fetchone()[0]
+            if parsed.get('publication_id'):
+                table, column, key, ts_col = 'publications', 'publication_id', parsed['publication_id'], 'created_at'
+            elif parsed.get('specialist_task_id'):
+                table, column, key, ts_col = 'specialist_tasks', 'task_id', parsed['specialist_task_id'], 'updated_at'
+            else:
+                table, column, key, ts_col = 'snapshots', 'snapshot_id', parsed.get('snapshot_id'), 'created_at'
+            created = db.execute(f'SELECT {ts_col} FROM {table} WHERE {column}=?', (key,)).fetchone()[0]
             reopened = db.execute("SELECT created_at FROM review_lifecycle_events WHERE obligation_id=? AND action='reopen' ORDER BY event_id DESC LIMIT 1",(row['obligation_id'],)).fetchone()
             if complete and reopened and created <= reopened[0]:
                 raise ValidationError('Review predates reopen; use a new report or explicit accept_previous')
@@ -508,9 +587,17 @@ class ReviewStore:
             limitations = fields.get('limitations', [])
             if not isinstance(limitations, list) or not all(isinstance(item, str) and item.strip() for item in limitations):
                 raise ValidationError('Review limitations must be a list of text')
-            identity = assessment_identity(db, self.root, report, row['target_ref'], fields.get('specialist_task_id'), content_identities) if review_type else None
+            spec_tid = fields.get('specialist_task_id')
+            if parsed.get('specialist_task_id'):
+                if spec_tid and spec_tid != parsed['specialist_task_id']:
+                    raise ValidationError('specialist_task_id does not match spec/<task_id> source_ref')
+                spec_tid = parsed['specialist_task_id']
+            identity = assessment_identity(db, self.root, report, row['target_ref'], spec_tid, content_identities) if review_type else None
+            snapshot_payload = {'result': result, 'complete': complete}
+            if spec_tid:
+                snapshot_payload['specialist_task_id'] = spec_tid
             review_event = event(db, row['obligation_id'], 'completed' if complete else 'report_partial', fields['reason'], refs,
-                  {'result': result, 'complete': complete}, request_id, actor)
+                  snapshot_payload, request_id, actor)
             if review_type:
                 db.execute('INSERT INTO review_assessments VALUES(?,?,?,?,?,?,?)',
                            (review_event, review_type, report, row['target_ref'], encoded(identity), encoded(limitations), now()))

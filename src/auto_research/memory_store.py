@@ -1918,12 +1918,40 @@ class MemoryStore:
             view['exploration_policy'] = project['config'].get('exploration_policy', 'off')
             view['conclusion_contract'] = project['config'].get('conclusion_contract', 'legacy-v1')
             return view
-        from .review_lifecycle import unresolved_challenges
+        from .review_lifecycle import extract_challenge_specialist_id, unresolved_challenges
         challenges=unresolved_challenges(db) if db.execute('PRAGMA user_version').fetchone()[0]>=11 else []
         if challenges:
+            challenge_items = []
+            for r in challenges[:4]:
+                item = {
+                    'target': r['target_ref'],
+                    'review_event': r['event_id'],
+                    'review_ref': json.loads(r['evidence_refs'])[0],
+                }
+                if r['reason']:
+                    item['reason'] = r['reason'][:180]
+                spec_id = extract_challenge_specialist_id(r)
+                if spec_id:
+                    item['specialist_task_id'] = spec_id
+                challenge_items.append(item)
             blocks.insert(0,('review_challenges',{'total':len(challenges),
-                'items':[{'target':r['target_ref'],'review_event':r['event_id'],'review_ref':json.loads(r['evidence_refs'])[0]} for r in challenges[:4]],
+                'items':challenge_items,
                 'expand':{'collection':'critical_now','kind':'review_challenge'}}))
+        if coordinator and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+            budget = self.runtime_budget_summary(db)
+            if budget.get('available'):
+                ub = budget.get('usage_breakdown') or {}
+                total_in = int(ub.get('input_uncached') or 0) + int(ub.get('cache_read') or 0)
+                if total_in > 0 or int(ub.get('output_gen') or 0) > 0 or budget.get('remaining_wall_seconds') is not None:
+                    snap = {
+                        'gen': int(ub.get('output_gen') or 0),
+                        'uncached_in': int(ub.get('input_uncached') or 0),
+                        'cache_hit_pct': round(100.0 * int(ub.get('cache_read') or 0) / total_in, 1) if total_in > 0 else 0.0,
+                        'compaction': int(ub.get('compaction_tokens') or 0),
+                    }
+                    if budget.get('remaining_wall_seconds') is not None:
+                        snap['remaining_wall_s'] = budget['remaining_wall_seconds']
+                    blocks.append(('budget_snapshot', snap))
         rendered: list[str] = []
         omitted: list[str] = []
         used = 0

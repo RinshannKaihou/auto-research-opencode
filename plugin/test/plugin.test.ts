@@ -806,6 +806,84 @@ test('native usage records actual variant once and external observations omit co
   if (process.env.R2_CAPTURE_TRACE) writeFileSync(new URL('../../docs/evidence/r2-runtime/native-invocations.jsonl',import.meta.url),text)
 })
 
+test('PR-3 1.7: compaction aggregate delta backfills usage_observations including out-of-order step race without double counting', async () => {
+  const host = await load()
+  await host.command('auto', 'ses_main', { goal: 'compaction aggregate backfill fixture' })
+
+  // Step 1 completes cleanly (1,000 input, 200 output, 500 cache_read => 1,700 tokens, cost 0.10).
+  host.events.push({ id: 'step1-start', type: 'session.step.started', data: { sessionID: 'ses_main', assistantMessageID: 'm1', model: { id: 'm', providerID: 'p' } } })
+  host.events.push({
+    id: 'step1-end',
+    type: 'session.step.ended',
+    data: {
+      sessionID: 'ses_main',
+      assistantMessageID: 'm1',
+      tokens: { input: 1000, output: 200, reasoning: 0, cache: { read: 500, write: 0 } },
+      cost: 0.10,
+    },
+  })
+  // Aggregate matching step 1 produces zero delta and creates no spurious aux row.
+  host.events.push({
+    id: 'agg-step1',
+    type: 'session.usage.updated',
+    data: {
+      sessionID: 'ses_main',
+      tokens: { input: 1000, output: 200, reasoning: 0, cache: { read: 500, write: 0 } },
+      cost: 0.10,
+    },
+  })
+
+  // Compaction 1 runs and only emits session.usage.updated (no session.usage.recorded).
+  await host.hooks.get('model.request')!({ sessionID: 'ses_main', kind: 'compaction', model: { id: 'm', providerID: 'p', variant: 'high' } })
+  host.events.push({
+    id: 'agg-comp1',
+    type: 'session.usage.updated',
+    data: {
+      sessionID: 'ses_main',
+      tokens: { input: 51000, output: 700, reasoning: 0, cache: { read: 2500, write: 0 } },
+      cost: 0.15,
+    },
+  })
+
+  // Out-of-order race: step 2 starts, compaction 2 starts, aggregate arrives BEFORE step 2 ends!
+  host.events.push({ id: 'step2-start', type: 'session.step.started', data: { sessionID: 'ses_main', assistantMessageID: 'm2', model: { id: 'm', providerID: 'p' } } })
+  await host.hooks.get('model.request')!({ sessionID: 'ses_main', kind: 'compaction', model: { id: 'm', providerID: 'p', variant: 'high' } })
+  // Aggregate includes step2 (+2000 input, +100 output) AND comp2 (+10000 input, +300 output).
+  host.events.push({
+    id: 'agg-race',
+    type: 'session.usage.updated',
+    data: {
+      sessionID: 'ses_main',
+      tokens: { input: 63000, output: 1100, reasoning: 0, cache: { read: 2500, write: 0 } },
+      cost: 0.22,
+    },
+  })
+  // Now step 2 ends, flushing pendingAggregate for ONLY comp2's exact delta (+10000 in, +300 out = 10300).
+  host.events.push({
+    id: 'step2-end',
+    type: 'session.step.ended',
+    data: {
+      sessionID: 'ses_main',
+      assistantMessageID: 'm2',
+      tokens: { input: 2000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 0.03,
+    },
+  })
+
+  let page: any
+  await until(async () => {
+    page = await host.call('research_query', 'ses_main', { collection: 'usage' })
+    const comp = page.items.filter((i: any) => i.purpose === 'compaction')
+    return comp.length === 2 && comp.every((i: any) => i.completeness === 'actual')
+  }, 'both compaction rows reconciled to actual', 4000)
+
+  const compRows = page.items.filter((i: any) => i.purpose === 'compaction')
+  expect(compRows.map((r: any) => r.amount).sort((a: number, b: number) => a - b)).toEqual([10300, 52500])
+  const totalObserved = page.items.reduce((sum: number, r: any) => sum + (r.amount ?? 0), 0)
+  // Exact match against final aggregate: 63000 + 1100 + 2500 = 66600 (zero discrepancy, zero double-count).
+  expect(totalObserved).toBe(66600)
+})
+
 test('wall deadline interrupts an active native session without waiting for a model end event',async()=>{
   const host=await load()
   await host.command('auto','ses_main',{goal:'deadline fixture'})
