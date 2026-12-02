@@ -151,7 +151,8 @@ def export_frozen_file(
                 if exc.errno not in (errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS, errno.EPERM):
                     raise
                 # Fallback for filesystems without hardlink support (e.g. exFAT):
-                # O_CREAT | O_EXCL guarantees atomic non-clobbering creation.
+                # O_CREAT | O_EXCL prevents concurrent clobbering and cleans up on Python errors;
+                # mid-write SIGKILL/power-loss atomicity is intentionally out of scope without OS atomic link/rename-noreplace.
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                 try:
                     dst_fd = os.open(destination, flags, 0o644)

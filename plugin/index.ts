@@ -595,6 +595,7 @@ export default Plugin.define({
             }
             await research.call('controller_ready', main)
           }
+          nativeObservations.markRootReady(root)
         })()
         controllers.set(root, existing)
         void existing.catch(() => { if (controllers.get(root) === existing) controllers.delete(root) })
