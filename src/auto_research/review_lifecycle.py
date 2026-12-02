@@ -75,7 +75,7 @@ def _validate_specialist_source(db, root, source_ref, resolved, spec_tid, *, com
     }
 
 
-def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, content_identities=None):
+def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, content_identities=None, *, complete=True):
     """Use ledger and host observations; never accept a caller's model identity."""
     source = frozen_refs.resolve(db, root, source_ref)
     target = frozen_refs.resolve(db, root, target_ref) if frozen_refs.is_frozen(target_ref) else None
@@ -120,18 +120,26 @@ def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, co
     parsed = frozen_refs.parse(source_ref)
     association = attempt = role = context_mode = message_id = published_at = None
     assigned_inputs = effective_tools = None
+    spec_incomplete = False
     if specialist_task_id:
         task = db.execute('SELECT * FROM specialist_tasks WHERE task_id=?', (specialist_task_id,)).fetchone()
         result = json.loads(task['result'] or '{}') if task else {}
         artifact = result.get('artifact') or {}
-        if not task or task['state'] != 'completed' or not task['exit_verified'] or not source.get('object') or artifact.get('version') != source['object']['version']:
+        if not task or not source.get('object') or artifact.get('version') != source['object']['version']:
             raise ValidationError('Specialist report does not match a verified completed specialist output')
         opened_spec, spec_path = frozen_refs.open(db, root, source_ref)
         if opened_spec['outcome'] != 'resolved' or not spec_path or not spec_path.is_file():
             raise ValidationError('Specialist review report could not be opened')
         spec_text, spec_meta = _extract_specialist_report_body(spec_path)
-        if not spec_text or (spec_meta and (spec_meta.get('incomplete') or spec_meta.get('unverified'))):
+        if not spec_text:
             raise ValidationError('Specialist report is empty, incomplete, or unverified')
+        spec_incomplete = bool(
+            task['state'] != 'completed'
+            or not task['exit_verified']
+            or (spec_meta and (spec_meta.get('incomplete') or spec_meta.get('unverified')))
+        )
+        if complete and spec_incomplete:
+            raise ValidationError('Specialist report does not match a verified completed specialist output')
         association = db.execute('SELECT * FROM associations WHERE session_id=? ORDER BY rowid DESC LIMIT 1', (task['child_session_id'],)).fetchone()
         role, context_mode = 'specialist', task['context_mode']
         assigned_inputs = json.loads(task['inputs'])
@@ -188,7 +196,8 @@ def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, co
             'author_model':author_model, 'same_model_as_author':same_model,
             'assigned_inputs':assigned_inputs, 'effective_tools':effective_tools, 'observed_execution_tools':observed_tools,
             'shared_research_context': False if context_mode == 'blind' else True if role in {'main', 'node_core', 'specialist'} else None,
-            'same_session_as_author': reviewer == author_session if reviewer and author_session else None}
+            'same_session_as_author': reviewer == author_session if reviewer and author_session else None,
+            **({'specialist_incomplete': True} if spec_incomplete else {})}
 
 
 def candidate(db, todo_id, kind, ref, node_id, at):
@@ -653,7 +662,7 @@ class ReviewStore:
                 spec_check = _validate_specialist_source(
                     db, self.root, report, resolved, spec_tid, complete=complete
                 )
-            identity = assessment_identity(db, self.root, report, row['target_ref'], spec_tid, content_identities) if review_type else None
+            identity = assessment_identity(db, self.root, report, row['target_ref'], spec_tid, content_identities, complete=complete) if review_type else None
             snapshot_payload = {'result': result, 'complete': complete}
             if spec_tid:
                 snapshot_payload['specialist_task_id'] = spec_tid

@@ -1724,8 +1724,11 @@ class RuntimeStore:
             if resolution['outcome'] != 'resolved' or path is None or not path.is_file():
                 raise ValidationError(f'Deliverable reference does not resolve to a frozen file: {ref}')
             project = self._project(db)
+            gen_row = db.execute('SELECT generation FROM workflow_project WHERE id=1').fetchone()
+            cur_gen = gen_row['generation'] if gen_row else 0
             config = dict(project['config'])
             config['current_deliverable_ref'] = ref
+            config['current_deliverable_generation'] = cur_gen
             db.execute('UPDATE project SET config=? WHERE project_id=?', (json.dumps(config, sort_keys=True), project['project_id']))
             self._event(db, 'project.deliverable_set', {'ref': ref, 'sha256': resolution['object']['version']})
             return {'current_deliverable_ref': ref, 'sha256': resolution['object']['version']}
@@ -1772,9 +1775,17 @@ class RuntimeStore:
 
     def _explicit_project_deliverable(self, db, generation: int | None = None):
         """Return ONLY an explicitly designated project-level deliverable ref; never guess from node outputs."""
+        if generation is None:
+            row = db.execute('SELECT generation FROM workflow_project WHERE id=1').fetchone()
+            generation = row['generation'] if row else 0
         config = self._project(db)['config']
         explicit_ref = config.get('current_deliverable_ref')
-        if isinstance(explicit_ref, str) and explicit_ref.strip():
+        explicit_gen = config.get('current_deliverable_generation')
+        if (
+            isinstance(explicit_ref, str)
+            and explicit_ref.strip()
+            and (explicit_gen is None or explicit_gen == generation)
+        ):
             described = self._describe_frozen_deliverable(db, explicit_ref.strip(), 'project_config')
             if described is not None:
                 return described
@@ -1783,9 +1794,6 @@ class RuntimeStore:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conclusion_publications'"
         ).fetchone()
         if has_cp:
-            if generation is None:
-                row = db.execute('SELECT generation FROM workflow_project WHERE id=1').fetchone()
-                generation = row['generation'] if row else 0
             bound = db.execute(
                 """
                 SELECT cp.publication_id, cp.report_item_id
