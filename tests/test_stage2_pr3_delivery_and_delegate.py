@@ -288,3 +288,73 @@ def test_evidence_v1_conclude_export_to_and_rollback_safety(tmp_path: Path):
     with store._read() as db:
         assert db.execute("SELECT COUNT(*) FROM project_conclusions").fetchone()[0] == 0
     assert (root / "answer.md").read_text(encoding="utf-8") == "PREVIOUS VERIFIED"
+
+    # 3. Non-directory parent path is rejected BEFORE commit (rolls back cleanly so retry succeeds);
+    #    transient post-commit OS write error records explicit exported.exact_match=False + committed=True
+    #    in requests.response so same-operation replay never silently claims export succeeded.
+    import os
+    (root / "blocked_parent").write_text("regular file, not dir", encoding="utf-8")
+    conclude_req = {
+        "method": "conclude",
+        "model_call": True,
+        "operation_id": "op-conclude-parent-retry",
+        "host_id": "opencode",
+        "session_id": "ses_main",
+        "fields": {
+            "summary": "Done",
+            "final_ref": f"pub/{pub2['publication_id']}#report",
+            "export_to": "blocked_parent/answer.md",
+            "outcome": "answered",
+            "gaps": [],
+            "review": {"status": "unreviewed", "refs": [], "limitations": ["self"]},
+        },
+    }
+    with pytest.raises(ArtifactError, match="not a directory"):
+        svc.handle({**conclude_req, "transport_id": "tr-blocked-1"})
+    with store._read() as db:
+        assert db.execute("SELECT COUNT(*) FROM project_conclusions").fetchone()[0] == 0
+    (root / "blocked_parent").unlink()
+    ok_res = svc.handle({**conclude_req, "transport_id": "tr-blocked-2"})["value"]
+    assert ok_res["exported"]["exact_match"] is True
+    assert (root / "blocked_parent" / "answer.md").read_text(encoding="utf-8") == "NEW DRAFT"
+    # Replay of the committed export returns the cached exported metadata without overwriting newer files
+    (root / "blocked_parent" / "answer.md").write_text("NEWER MANUAL EDIT", encoding="utf-8")
+    replay_res = svc.handle({**conclude_req, "transport_id": "tr-blocked-3"})["value"]
+    assert replay_res["exported"]["exact_match"] is True
+    assert (root / "blocked_parent" / "answer.md").read_text(encoding="utf-8") == "NEWER MANUAL EDIT"
+
+    # Transient post-commit os.replace error on publish returns explicit committed=True + exact_match=False on both initial call and replay
+    tr_dir = tmp_path / "transient"
+    tr_dir.mkdir()
+    svc2, root2, call2 = _setup(tr_dir)
+    call2("focus", node_id=None, role="planner", mode="manual")
+    (root2 / "ms.md").write_text("MANUSCRIPT", encoding="utf-8")
+    (root2 / "out.md").write_text("OLD", encoding="utf-8")
+    orig_replace = os.replace
+    target2 = (root2 / "out.md").resolve()
+
+    def _deny_replace(src, dst):
+        if Path(dst).resolve() == target2:
+            raise PermissionError("simulated write deny")
+        return orig_replace(src, dst)
+
+    pub_req = {
+        "method": "publish",
+        "model_call": True,
+        "operation_id": "op-pub-transient",
+        "host_id": "opencode",
+        "session_id": "ses_main",
+        "status": "complete",
+        "summary": "Final",
+        "items": [{"item_id": "report", "kind": "report", "source_path": "ms.md"}],
+        "export_to": "out.md",
+    }
+    with patch("os.replace", _deny_replace):
+        first_pub = svc2.handle({**pub_req, "transport_id": "tr-p1"})["value"]
+    assert first_pub["publication_id"]
+    assert first_pub["exported"]["exact_match"] is False
+    assert first_pub["exported"]["committed"] is True
+    assert first_pub["exported"]["ref"] == f"pub/{first_pub['publication_id']}#report"
+    assert "PermissionError" in first_pub["exported"]["error"]
+    replay_pub = svc2.handle({**pub_req, "transport_id": "tr-p2"})["value"]
+    assert replay_pub["exported"] == first_pub["exported"]

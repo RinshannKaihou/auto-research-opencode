@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -195,6 +196,39 @@ def export_frozen_file(
         "bytes": len(data),
         "exact_match": True,
     }
+
+
+def run_post_commit_export(
+    store,
+    request_id: str,
+    export_root: str | Path,
+    ref: str,
+    target_path: str,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Run atomic file export after DB commit and record the exact outcome in requests.response."""
+    try:
+        with store._read() as db:
+            exported = export_frozen_file(db, store.root, export_root, ref, target_path, overwrite=True)
+        updated = {**result, "exported": exported}
+    except (OSError, ArtifactError, ValidationError) as exc:
+        updated = {
+            **result,
+            "exported": {
+                "exact_match": False,
+                "committed": True,
+                "ref": ref,
+                "target_path": target_path,
+                "error": f"{type(exc).__name__}: {exc}",
+            },
+        }
+    with store._connection() as db:
+        db.execute(
+            "UPDATE requests SET response=? WHERE request_id=?",
+            (json.dumps(updated, ensure_ascii=False, sort_keys=True), request_id),
+        )
+        db.commit()
+    return updated
 
 
 def diff_frozen_and_target(
