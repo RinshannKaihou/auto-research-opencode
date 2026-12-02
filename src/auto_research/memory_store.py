@@ -952,7 +952,7 @@ class MemoryStore:
                                                   current=current["checks"])
             auto_inferred = False
             if 'preset' in payload:
-                if eff_expected != referenced_revision:
+                if referenced_revision is not None and eff_expected != referenced_revision:
                     raise ValidationError('preset expected_revision must match the fixed ref')
                 change_fields = revision_presets.expand(payload, current)
                 preserve = revision_presets.sources(payload, current, value)
