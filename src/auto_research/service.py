@@ -1576,6 +1576,11 @@ class NativeService:
                 if fields.get("node_id") not in {None, node_id}:
                     raise ValueError("Specialist node_id must match the caller's node")
                 fields["node_id"] = node_id
+                if fields.get("inputs") and isinstance(fields["inputs"], list):
+                    fields["inputs"] = [
+                        frozen_refs.canonicalize_ref(r) if isinstance(r, str) else r
+                        for r in fields["inputs"]
+                    ]
                 if fields.get("context_mode", "research") == "blind":
                     if not fields.get("inputs"):
                         raise ValueError("Blind review requires frozen file publication-item inputs")
@@ -1740,11 +1745,12 @@ class NativeService:
                 )
             elif method == "publish":
                 operation_id = self._operation(request)
+                publish_cwd = Path(role["cwd"]) if role and role["cwd"] else root
                 items = self._publish_items(
                     root,
                     operation_id,
                     request.get("items", []),
-                    Path(role["cwd"]) if role and role["cwd"] else root,
+                    publish_cwd,
                 )
                 value = store.publish_metadata(
                     host_id,
@@ -1758,6 +1764,9 @@ class NativeService:
                     asserted_at=self._asserted_at(store, request, host_id, session_id),
                     display=request.get("display"),
                     draft_id=request.get('draft_id'), report_item_id=request.get('report_item_id'),
+                    is_deliverable=bool(request.get("is_deliverable") or request.get("export_to")),
+                    export_to=request.get("export_to"),
+                    export_root=publish_cwd,
                 )
             elif method == "relate":
                 if request.get('contract_version') in {'r2-v1', 'r2-v2'}:

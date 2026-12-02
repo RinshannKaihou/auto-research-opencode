@@ -768,6 +768,9 @@ export default Plugin.define({
         case "exploration_decide":
           return engine.explorationDecide(sessionID, args, operationID)
         case "delegate":
+          if (Array.isArray(args.tasks)) {
+            return specialists.delegateBatch(sessionID, args.tasks as SpecialistTask[], call.signal, operationID)
+          }
           return specialists.delegate(sessionID, args as unknown as SpecialistTask, call.signal, operationID)
         case "delegate_batch":
           return specialists.delegateBatch(sessionID, args.tasks as SpecialistTask[], call.signal, operationID)
@@ -930,10 +933,13 @@ export default Plugin.define({
           if (conclude) {
             const spec = TOOLS.find(tool => tool.name === 'research_conclude')!.parameters
             const keys = evidenceContract ? ['summary', 'final_ref', 'draft_id'] : ['summary', 'final_ref', 'outcome', 'gaps', 'review']
-            conclude.input = parameters(Object.fromEntries(keys.map(key => [key, {...spec[key], required:true}]))) as typeof conclude.input
+            conclude.input = parameters({
+              ...Object.fromEntries(keys.map(key => [key, {...spec[key], required:true}])),
+              export_to: { ...spec.export_to, required: false },
+            }) as typeof conclude.input
             conclude.description = evidenceContract
-              ? 'Conclude using the prepared draft and its published final report after the complete draft was delivered in this model request.'
-              : 'Conclude with a complete final report, the outcome, remaining gaps and an explicitly declared review.'
+              ? 'Conclude using the prepared draft and its published final report after the complete draft was delivered in this model request. Optional export_to atomically copies final_ref with SHA-256 verification.'
+              : 'Conclude with a complete final report, the outcome, remaining gaps and an explicitly declared review. Optional export_to atomically copies final_ref (e.g. answer.md) with SHA-256 verification.'
           }
           if (controlInstructions(run, pause)) {
             if (run === 'running' && pause === 'awaiting_user') {

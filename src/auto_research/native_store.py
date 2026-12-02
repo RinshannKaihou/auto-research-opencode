@@ -1106,6 +1106,8 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
         knowledge_refs: list[str] | None = None,
         *, asserted_at: dict | None = None, display: dict | None = None,
         draft_id: str | None = None, report_item_id: str | None = None,
+        is_deliverable: bool = False, export_to: str | None = None,
+        export_root: Path | None = None,
     ) -> dict:
         if status not in {"partial", "complete"}:
             raise ValidationError("publication status must be partial or complete")
@@ -1160,6 +1162,12 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
         }
         if draft_id is not None:
             payload.update(draft_id=draft_id, report_item_id=report_item_id)
+        if is_deliverable:
+            payload["is_deliverable"] = True
+        if export_to is not None:
+            if not isinstance(export_to, str) or not export_to.strip():
+                raise ValidationError("export_to must be a relative workspace path")
+            payload["export_to"] = export_to.strip()
 
         def check_draft(db):
             from .exploration_store import _main
@@ -1282,6 +1290,34 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
                 value["display_warnings"] = list(display_warnings)
             if draft:
                 value.update(draft_id=draft_id, appendix_ref=f'pub/{publication_id}#evidence-appendix')
+            if is_deliverable or export_to is not None:
+                from .publication_display import DISPLAY_KIND
+                file_candidates = [
+                    it for it in normalized
+                    if it.get("kind") != DISPLAY_KIND and it.get("object_kind") == "file" and it.get("object_version")
+                ]
+                chosen = None
+                if report_item_id:
+                    chosen = next((it for it in file_candidates if it["item_id"] == report_item_id), None)
+                if chosen is None and file_candidates:
+                    chosen = file_candidates[0]
+                if chosen is None:
+                    if export_to is not None:
+                        raise ValidationError("export_to requires at least one frozen file item in this publication")
+                else:
+                    deliverable_ref = f"pub/{publication_id}#{chosen['item_id']}"
+                    if export_to is not None:
+                        from . import artifact_ops
+                        exported = artifact_ops.export_frozen_file(
+                            db, self.root, export_root or self.root, deliverable_ref, export_to.strip(), overwrite=True
+                        )
+                        value["exported"] = exported
+                    proj_row = db.execute("SELECT config FROM project LIMIT 1").fetchone()
+                    if proj_row is not None:
+                        cfg = json.loads(proj_row["config"])
+                        cfg["current_deliverable_ref"] = deliverable_ref
+                        db.execute("UPDATE project SET config=?", (_json(cfg),))
+                    value["deliverable_ref"] = deliverable_ref
             if status == "complete":
                 # R25: checked and stored inside the publishing transaction, so
                 # the receipt names the exact ledger position it was taken at.
