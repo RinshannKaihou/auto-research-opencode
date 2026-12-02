@@ -33,12 +33,27 @@ function parseTokens(raw: any): TokenCounts | null {
   }
 }
 
+interface DeferredUsage {
+  session: string
+  fields: Record<string, unknown>
+  id: string
+  aux?: { queueKey: string; requestKey: string }
+}
+
+const MAX_DEFERRED_PER_ROOT = 64
+
+function isRecoveryPending(error: any): boolean {
+  return error?.code === 'research_control_recovery_pending'
+}
+
 export class NativeObservations {
   private auxiliary = new Map<string, string[]>()
   private seen = new Map<string, Set<string>>()
   private inFlightPrimary = new Map<string, number>()
   private pendingAggregate = new Map<string, AggregateSnapshot>()
   private saveQueue = new Map<string, Promise<void>>()
+  private deferred = new Map<string, DeferredUsage[]>()
+  private readyRoots = new Set<string>()
   constructor(private research: Research, private log: Observations) {}
 
   forget(session: string): void {
@@ -47,6 +62,51 @@ export class NativeObservations {
     this.pendingAggregate.delete(session)
     this.saveQueue.delete(session)
     for (const key of this.auxiliary.keys()) if (key.startsWith(session + ':')) this.auxiliary.delete(key)
+    for (const [root, items] of this.deferred) {
+      const kept = items.filter(item => item.session !== session)
+      if (kept.length) this.deferred.set(root, kept)
+      else this.deferred.delete(root)
+    }
+  }
+
+  markRootReady(root: string): void {
+    this.readyRoots.add(root)
+    const queued = this.deferred.get(root)
+    if (!queued?.length) return
+    this.deferred.delete(root)
+    for (const item of queued) {
+      void this.enqueue(item.session, () => this.persist(root, item, false))
+    }
+  }
+
+  private defer(root: string, item: DeferredUsage): void {
+    if (this.readyRoots.has(root)) {
+      void this.enqueue(item.session, () => this.persist(root, item, false))
+      return
+    }
+    const list = this.deferred.get(root) ?? []
+    if (list.length < MAX_DEFERRED_PER_ROOT) {
+      list.push(item)
+      this.deferred.set(root, list)
+    }
+  }
+
+  private async persist(root: string, item: DeferredUsage, allowDefer: boolean): Promise<void> {
+    try {
+      const res: any = await this.research.call('runtime_native_event', item.session, { fields: item.fields }, `native:${item.id}`)
+      if (item.aux && res?.aggregate_reconcile !== 'zero_delta') {
+        this.consumePendingAux(item.aux.queueKey, item.aux.requestKey)
+      }
+    } catch (error: any) {
+      if (allowDefer && isRecoveryPending(error)) {
+        this.defer(root, item)
+        return
+      }
+      this.log.append(root, {
+        phase: 'coverage_gap', source: 'native_usage', session_id: item.session, event_id: item.id,
+        error_code: error?.code ?? 'storage_unavailable',
+      })
+    }
   }
 
   private peekPendingAux(session: string): { queueKey: string; kind: string; requestKey: string } | null {
@@ -109,34 +169,14 @@ export class NativeObservations {
         aggregate_cost: snapshot.cost,
       }
       this.log.append(root, { ...fields, phase: 'native_usage', usage_phase: fields.phase, session_id: session, event_id: dedupKey })
-      try {
-        const res: any = await this.research.call('runtime_native_event', session, { fields }, `native:${dedupKey}`)
-        if (res?.aggregate_reconcile !== 'zero_delta') {
-          this.consumePendingAux(aux.queueKey, aux.requestKey)
-        }
-      } catch (error: any) {
-        this.log.append(root, {
-          phase: 'coverage_gap', source: 'native_usage', session_id: session, event_id: dedupKey,
-          error_code: error?.code ?? 'storage_unavailable',
-        })
-      }
+      await this.persist(root, { session, fields, id: dedupKey, aux }, true)
     })
   }
 
   private save(session: string, fields: Record<string, unknown>, id: string): Promise<void> {
     const root = this.research.rootOf(session)!
     this.log.append(root, { ...fields, phase: 'native_usage', usage_phase: fields.phase, session_id: session, event_id: id })
-    return this.enqueue(session, () =>
-      this.research.call('runtime_native_event', session, { fields }, `native:${id}`).then(
-        () => undefined,
-        error => {
-          this.log.append(root, {
-            phase: 'coverage_gap', source: 'native_usage', session_id: session, event_id: id,
-            error_code: error.code ?? 'storage_unavailable',
-          })
-        },
-      ),
-    )
+    return this.enqueue(session, () => this.persist(root, { session, fields, id }, true))
   }
 
   modelRequest(request: any): void {

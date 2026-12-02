@@ -383,6 +383,24 @@ def test_incomplete_and_empty_specialist_reports_cannot_complete_review_even_wit
     assert recorded_partial["state"] != "completed"
     assert recorded_partial["review_status"] != "completed"
 
+    # Typed partial findings (complete=False + review_type) are also allowed for non-empty incomplete specialist reports.
+    typed_partial = _call(
+        service,
+        "ses_main",
+        "relate",
+        "rel-partial-typed-ok",
+        contract_version="r2-v1",
+        source_ref=f"spec/{partial_tid}",
+        target_ref=target_ref,
+        label="reviews",
+        note="Preliminary semantic challenge before timeout",
+        obligation_id=ob["obligation_id"],
+        result="challenges",
+        review_type="semantic_inference",
+        complete=False,
+    )
+    assert typed_partial["state"] != "completed"
+
     # 3. Plain publication attaching nonexistent or mismatched specialist_task_id MUST be rejected even without review_type!
     (root / "plain_rev.md").write_text("Plain review text.", encoding="utf-8")
     pub_plain = _call(
