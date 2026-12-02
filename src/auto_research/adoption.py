@@ -55,14 +55,12 @@ class AdoptionStore:
             else:
                 if not isinstance(revision, dict) or set(revision) - allowed:
                     raise ValidationError('Typed knowledge relation requires explicit revision fields')
-                source = self._resolve_relate_ref(fields['source_ref'])
-                value = dict(ref=source, changes={}, reason=fields['note'], preset='custom', **revision,
-                             _contract_version='r2-v1')
+                value = dict(ref=canon_source, changes={}, reason=fields['note'], preset='custom', **revision,
+                             _contract_version='r2-v2', _allow_bare_ref=True)
             if label == 'motivated_by':
-                value['_append_motivation'] = canon_target if value.get('_contract_version') == 'r2-v2' else self._resolve_relate_ref(fields['target_ref'])
+                value['_append_motivation'] = canon_target
             else:
-                tgt = canon_target if value.get('_contract_version') == 'r2-v2' else self._resolve_relate_ref(fields['target_ref'])
-                value['relations'] = [{'type': label, 'target': tgt}]
+                value['relations'] = [{'type': label, 'target': canon_target}]
             return self.revise_knowledge(value, operation, asserted_at=actor)
         source = self._resolve_relate_ref(fields['source_ref']) if is_v2 else fields['source_ref']
         target = self._resolve_relate_ref(fields['target_ref']) if is_v2 else fields['target_ref']

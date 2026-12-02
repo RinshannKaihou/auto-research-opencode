@@ -271,6 +271,15 @@ def test_revise_record_and_relate_r2_v2_inference_and_invariants(tmp_path: Path)
     first_rel = svc.handle(op_req)["value"]
     retry_rel = svc.handle({**op_req, "transport_id": "tr-2"})["value"]
     assert retry_rel["ref"] == first_rel["ref"]
+    explicit_req = {
+        **op_req,
+        "operation_id": "op-relate-bare-explicit-idem",
+        "transport_id": "tr-3",
+        "revision": {"change_kind": "reword", "affected_scope_mode": "none", "affected_scope": []},
+    }
+    exp_first = svc.handle(explicit_req)["value"]
+    exp_retry = svc.handle({**explicit_req, "transport_id": "tr-4"})["value"]
+    assert exp_retry["ref"] == exp_first["ref"]
 
     # 3. Revise evidence_refs -> infers correct/versions/[K@3] + does NOT preserve stale execution_refs
     r4 = call(
