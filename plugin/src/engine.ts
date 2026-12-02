@@ -106,6 +106,21 @@ export function fairTaskOrder(tasks: any[], afterScope?: string): any[] {
   return result
 }
 
+export function formatWindDownNote(state: any, role: string | undefined): string {
+  const rb = state?.runtime_budget
+  if (rb?.phase !== "wind_down") return ""
+  const reasons: string[] = Array.isArray(rb.wind_down_reasons) ? rb.wind_down_reasons : []
+  // state.runtime_budget reflects main's session_turns (scope_owner='project'), not node_core's own turns.
+  if (role === "node_core" && reasons.length > 0 && reasons.every((item) => item === "session_turns")) {
+    return ""
+  }
+  const pct = typeof rb.remaining_pct === "number" ? `（剩余约 ${Math.round(rb.remaining_pct)}%）` : ""
+  if (role === "node_core") {
+    return ` 项目预算进入收尾保留区${pct}，请尽快发布当前最优可用成果并调用 research_finish。`
+  }
+  return ` 预算进入收尾保留区${pct}，优先综合已有证据、用 export_to 交付最优成稿或仅对明确关键缺口做定向补证。`
+}
+
 export class Engine {
   /** In-memory rotation hint; durable queue order remains the restart fallback. */
   private lastScheduledScope: Map<string,string>
@@ -634,10 +649,11 @@ export class Engine {
 
   private async continueSession(sessionID: string, state: any, reason = ""): Promise<void> {
     const row = state.workflow?.session
+    const windDown = formatWindDownNote(state, row?.role)
     const text =
       row?.role === "node_core"
-        ? `${reason}继续完成节点 ${row.node_id}。完成或受阻时调用 research_finish。`
-        : `${reason}继续推进研究。${this.progressLine(state)}按角色说明决定下一步；有节点在运行而你没有别的工作时调用 research_wait；目标已经回答时发布最终报告并调用 research_conclude。`
+        ? `${reason}继续完成节点 ${row.node_id}。完成或受阻时调用 research_finish。${windDown}`
+        : `${reason}继续推进研究。${this.progressLine(state)}按角色说明决定下一步；有节点在运行而你没有别的工作时调用 research_wait；目标已经回答时发布最终报告并调用 research_conclude。${windDown}`
     try { await this.say(sessionID, text, true, "继续") }
     catch (error) {
       if (!isSessionEntryError(error) || !wasNotSent(error, 'synthetic')) throw error
@@ -825,7 +841,7 @@ export class Engine {
       const intent = await this.call("notification_wake_begin", main, { notification_id: wakeNotice.notification_id })
       if (intent.send) {
         try {
-          await this.say(main, `等待的节点有了结果。继续推进研究。${this.progressLine(state)}`, true,
+          await this.say(main, `等待的节点有了结果。继续推进研究。${this.progressLine(state)}${formatWindDownNote(state, "main")}`, true,
             delivered.length ? `收到 ${delivered.length} 条节点消息，继续` : "等待结束，继续", intent.message_id, intent.intent_id)
           await this.call("notification_wake_confirm", main, { intent_id: intent.intent_id, message_id: intent.message_id },
             `notification-wake-confirm:${wakeNotice.notification_id}`)
