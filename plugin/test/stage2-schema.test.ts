@@ -48,5 +48,9 @@ describe("Stage 2 PR-2.1 mode-scoped schema narrowing", () => {
     expect(mainFull.research_query.input.properties.decision_refs).toBeDefined()
     expect(mainFull.research_publish.input.properties.draft_id).toBeDefined()
     expect(mainFull.research_publish.input.properties.report_item_id).toBeDefined()
+
+    const nodeFull = buildRoleMap("node_core", { explorationActive: true, evidenceContract: true })
+    expect(nodeFull.research_query.input.properties.scope_id).toBeDefined()
+    expect(nodeFull.research_query.input.properties.refs).toBeDefined()
   })
 })

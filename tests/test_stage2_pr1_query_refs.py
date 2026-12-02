@@ -161,9 +161,15 @@ def test_query_aliases_review_filters_material_cursor_and_specialist_auth(tmp_pa
     assert by_node["available"] is True
     with pytest.raises(ValidationError, match="Unsupported review filters"):
         call("query", collection="review_obligations", node_id=node_id, scope_owner="project")
-    by_target = call("query", collection="review_events", target_ref=f"{pub_id}#report")
+    by_target = call("query", collection="review_events", target_ref=f"{pub_id}#report", limit=1)
     assert by_target["available"] is True
-    assert len(by_target["items"]) >= 1
+    assert len(by_target["items"]) == 1
+    # Adding a new filter onto an existing cursor resets to page 0 cleanly with cursor_reset=True
+    unfiltered_ev = call("query", collection="review_events", limit=1)
+    if unfiltered_ev["cursor"] is not None:
+        reset_ev = call("query", collection="review_events", obligation_id="RO-nonexistent", limit=1, cursor=unfiltered_ev["cursor"])
+        assert reset_ev["items"] == []
+        assert reset_ev.get("cursor_reset") is True
 
     # 5. Helpful unsupported collection message
     with pytest.raises(ValidationError, match="Valid default collections"):
@@ -220,8 +226,10 @@ def test_query_aliases_review_filters_material_cursor_and_specialist_auth(tmp_pa
     assert r_parent["kind"] == "specialist-report"
     assert "VERDICT: SOUND" in r_parent["text"]
     r_main = call("query", session_id="ses_main", collection="evidence", material_ref=tid)
-    assert r_main["kind"] == "specialist-report"
-    assert "VERDICT: SOUND" in r_main["text"]
+    assert r_main["part"] == "material"
+    assert r_main["material_ref"] == f"spec/{tid}"
+    assert "VERDICT: SOUND" in r_main["chunk"]
+    assert r_main["end"] == r_main["total_bytes"]
     # Bare ref="S-<hex>" still returns specialist-task metadata for backward compatibility
     r_meta = call("query", session_id="ses_main", ref=tid)
     assert r_meta["kind"] == "specialist-task"

@@ -722,13 +722,7 @@ class ReviewStore:
             if db.execute('PRAGMA user_version').fetchone()[0] < 11:
                 return {'available': False, 'reason':'requires_migration', 'items':[], 'cursor':None, 'total':None}
             project = self._project(db)['project_id']
-            if cursor:
-                if cursor['project_id'] != project or cursor['collection'] != collection:
-                    raise ValidationError('read_view_changed: review cursor belongs to another project/collection')
-                if any(key in filters and filters[key] != value for key,value in cursor['filters'].items()):
-                    raise ValidationError('read_view_changed: review filters changed')
-                filters = cursor['filters']
-            if collection == 'review_obligations':
+            if collection in {'review_obligations', 'review_events'}:
                 if 'node_id' in filters:
                     node_owner = f"node:{filters.pop('node_id')}"
                     if 'scope_owner' in filters and filters['scope_owner'] != node_owner:
@@ -736,29 +730,43 @@ class ReviewStore:
                     filters['scope_owner'] = node_owner
                 if 'target_ref' in filters and isinstance(filters['target_ref'], str):
                     filters['target_ref'] = frozen_refs.canonicalize_ref(filters['target_ref'])
+            cursor_reset = False
+            if cursor:
+                if cursor['project_id'] != project or cursor['collection'] != collection:
+                    raise ValidationError('read_view_changed: review cursor belongs to another project/collection')
+                cur_filters = dict(cursor.get('filters') or {})
+                if not filters:
+                    filters = cur_filters
+                elif filters != cur_filters:
+                    cursor = None
+                    cursor_reset = True
             allowed = (
                 {'node_id', 'trigger_kind'}
                 if collection == 'review_candidates'
                 else {'generation', 'scope_owner', 'state', 'target_ref', 'change_id', 'obligation_id'}
                 if collection == 'review_obligations'
-                else {'obligation_id', 'target_ref'}
+                else {'obligation_id', 'target_ref', 'scope_owner', 'state'}
             )
             if set(filters) - allowed:
                 raise ValidationError('Unsupported review filters')
-            if collection == 'review_events' and 'target_ref' in filters:
-                target_filter = frozen_refs.canonicalize_ref(filters.pop('target_ref'))
-                clauses = [f'e.{key}=?' for key in filters] + ['o.target_ref=?']
-                params = (*filters.values(), target_filter)
+            if collection == 'review_events' and any(k in filters for k in ('target_ref', 'scope_owner', 'state')):
+                clauses = []
+                params_list = []
+                for key, val in filters.items():
+                    if key in {'target_ref', 'scope_owner', 'state'}:
+                        clauses.append(f'o.{key}=?')
+                    else:
+                        clauses.append(f'e.{key}=?')
+                    params_list.append(val)
                 rows = [
                     dict(r)
                     for r in db.execute(
                         f'SELECT e.rowid AS _row,e.* FROM review_lifecycle_events e '
                         f'JOIN review_obligations o USING(obligation_id) '
                         f'WHERE {" AND ".join(clauses)} ORDER BY e.rowid',
-                        params,
+                        tuple(params_list),
                     )
                 ]
-                filters = {**filters, 'target_ref': target_filter}
             else:
                 clause = ' AND '.join(f'{key}=?' for key in filters) or '1'
                 rows = [dict(r) for r in db.execute(f'SELECT rowid AS _row,* FROM {tables[collection]} WHERE {clause} ORDER BY rowid', tuple(filters.values()))]
@@ -780,6 +788,9 @@ class ReviewStore:
                         if key in value:
                             value[key] = json.loads(value[key])
                 items.append(value)
-            return {'available':True, 'items':items, 'total':len(rows), 'cursor':
+            result = {'available':True, 'items':items, 'total':len(rows), 'cursor':
                 {'project_id':project,'collection':collection,'filters':filters,'fingerprint':fingerprint,'offset':offset+limit}
                 if offset+limit<len(rows) else None}
+            if cursor_reset:
+                result['cursor_reset'] = True
+            return result

@@ -966,6 +966,11 @@ export default Plugin.define({
             }
           }
           if (pause === 'wait' && !finishing) delete request.tools.research_exploration
+        } else if (role === 'node_core') {
+          const state = await research.call<any>('status', request.sessionID)
+          const explorationPolicy = state.project?.config?.exploration_policy
+          explorationActive = explorationPolicy === 'exploration-v1' || Boolean(state.exploration_closing_allowed)
+          evidenceContract = state.project?.config?.conclusion_contract === 'evidence-v1'
         }
         narrowModeTools(request.tools as Record<string, { description: string; input: unknown }>, {
           role,
