@@ -85,6 +85,8 @@ export default Plugin.define({
     const shellSeen = lifecycle.state.shellSeen ??= new Set()
     const terminalCalls: Map<string, Set<{ execution?: string; step?: string }>> =
       lifecycle.state.terminalCalls ??= new Map()
+    const finishingGuard: Map<string, string> =
+      lifecycle.state.finishingGuard ??= new Map()
     const queuedGuidance: Map<string, { id: string; text: string; execution?: string; delivered?: boolean }[]> =
       lifecycle.state.queuedGuidance ??= new Map()
     let queuedEvents = 0
@@ -98,6 +100,7 @@ export default Plugin.define({
       const markers = lifecycle.state.waitFinishes
       const marker = markers?.get(sessionID)
       if (marker && (execution === undefined || marker.execution === execution)) markers!.delete(sessionID)
+      if (execution === undefined || finishingGuard.get(sessionID) === execution) finishingGuard.delete(sessionID)
     }
     const GUIDANCE_QUEUE_LIMIT = 16
     /**
@@ -265,6 +268,7 @@ export default Plugin.define({
       session=>{
         nativeObservations.forget(session)
         lifecycle.state.waitFinishes?.delete(session)
+        finishingGuard.delete(session)
         terminalCalls.delete(session)
         queuedGuidance.delete(session)
         for(const key of externalStarts.keys())if(key.startsWith(session+':'))externalStarts.delete(key)
@@ -480,6 +484,16 @@ export default Plugin.define({
         }
       }
       const role = research.roleOf(request.sessionID)
+      const activeFinishExec = finishingGuard.get(request.sessionID)
+      if (activeFinishExec !== undefined) {
+        if (activeFinishExec === engine.executionToken(request.sessionID)) {
+          throw new ToolError({
+            message: 'This execution is finishing after an accepted wait/finish; no further tool calls are allowed. End this response in brief plain text.',
+            metadata: { code: 'research_finishing_barrier', retryable: false, allow_fallback: false },
+          })
+        }
+        finishingGuard.delete(request.sessionID)
+      }
       if (!keepsTool(request.tool, true, role, specialists?.toolsOf(request.sessionID) ?? [])) {
         const message = role === 'main' ? '主协调不能执行此工具；节点工作必须交给节点执行会话。'
           : role === 'specialist' ? '专家只能使用本任务明确授予的只读工具。'
@@ -883,7 +897,7 @@ export default Plugin.define({
           const explorationPolicy = state.project?.config?.exploration_policy
           const explorationMode = state.project?.config?.exploration_mode
             ?? (explorationPolicy === 'exploration-v1' ? 'on' : 'off')
-          if (explorationMode === 'off' || pause === 'wait') delete request.tools.research_exploration
+          if (explorationMode === 'off') delete request.tools.research_exploration
           else if (explorationPolicy === 'exploration-v1' && request.tools.research_exploration) {
             const spec = TOOLS.find(tool => tool.name === 'research_exploration')!.parameters
             const askOnly = {
@@ -947,6 +961,7 @@ export default Plugin.define({
               markerCleared = true
             }
           }
+          if (pause === 'wait' && !finishing) delete request.tools.research_exploration
         }
         if (role === 'node_core') {
           if (!await engine.nodeTurnAllowed(request.sessionID)) {
@@ -1032,16 +1047,12 @@ export default Plugin.define({
           fullSystem = true
           degraded = true
         }
-        if (finishing) for (const name of Object.keys(request.tools)) delete request.tools[name]
-        else if (readOnly) for (const name of Object.keys(request.tools)) {
-          if (!COORDINATOR_NATIVE_READS.has(name) && !RESEARCH_READS.has(name)) delete request.tools[name]
-        }
-        if (needsResearchTools && !finishing && !readOnly && boundaryStable) assertResearchTools(root, role, new Set(Object.keys(request.tools)))
         // In tail mode the stable blocks stay in the system prompt and the
         // volatile ones travel in one temporary message after the history.
-        // The stale notice, the blockless control fallbacks and an unstable
-        // boundary keep the old system placement: they change the safety text.
-        let tailMode = !finishing && !fullSystem && contextPlacement === 'tail' && !!text
+        // Keep tools and tailMode intact on finishing turns when a legal cache
+        // boundary exists so KV-cache prefixes stay byte-identical; finishingGuard
+        // enforces the tool-free barrier in execute.before.
+        let tailMode = !fullSystem && contextPlacement === 'tail' && !!text
           && text.startsWith('Research context:\n') && !text.includes(STALE_CONTEXT_MARKER)
         let stable = text ?? ''
         const tail: string[] = []
@@ -1053,11 +1064,23 @@ export default Plugin.define({
             stable = split.stable
             if (split.volatile) tail.push(split.volatile)
           } else {
-            // No legal breakpoint before the tail: keep today's placement for
+            // No legal breakpoint before the tail: keep system placement for
             // this request instead of caching a message that disappears.
             tailMode = false
           }
         }
+        if (finishing) {
+          if (executionAtStart !== undefined) finishingGuard.set(request.sessionID, executionAtStart)
+          if (!tailMode) for (const name of Object.keys(request.tools)) delete request.tools[name]
+        } else {
+          if (executionAtStart === undefined || finishingGuard.get(request.sessionID) !== executionAtStart) {
+            finishingGuard.delete(request.sessionID)
+          }
+          if (readOnly) for (const name of Object.keys(request.tools)) {
+            if (!COORDINATOR_NATIVE_READS.has(name) && !RESEARCH_READS.has(name)) delete request.tools[name]
+          }
+        }
+        if (needsResearchTools && !finishing && !readOnly && boundaryStable) assertResearchTools(root, role, new Set(Object.keys(request.tools)))
         if (text && stable) request.system.push({ type: "text", text: stable })
         if (issues.length) {
           const warning = `Evidence delivery was not fully confirmed (${issues.join(', ')}). Re-read the affected pages and retry.`
@@ -1078,13 +1101,15 @@ export default Plugin.define({
           const newInput = stepInput === undefined
             ? request.messages.some((message: any) => message?.role === 'user')
             : stepInput !== null
-          request.system.push({ type: 'text', text: newInput
+          const finishingNote = newInput
             ? 'A user message arrived while this terminal action was still pending. This execution is finishing and no tools are available: answer that message in text without starting new work. The engine commits the pending result after this response ends.'
             : finishing === 'finish'
             ? 'A research finish was accepted in this execution. End this response without further work; ' +
               'the engine will commit the node result and notify the coordinator after this execution ends. Do not call tools.'
             : 'A research wait was accepted in this execution. Acknowledge that the coordinator is waiting and end this response; ' +
-            'the engine will deliver the result and wake the coordinator. Do not call tools.' })
+            'the engine will deliver the result and wake the coordinator. Do not call tools.'
+          if (tailMode) tail.push(finishingNote)
+          else request.system.push({ type: 'text', text: finishingNote })
         }
         // Allocate a new array: the boundary helper returns the host's array
         // when the history already carries a hint, and the tail must never be

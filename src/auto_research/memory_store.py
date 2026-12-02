@@ -1821,18 +1821,15 @@ class MemoryStore:
                                  "Only an explicit /research auto can resume autonomous research.")
                 control_override = (f"Run state: {run_state}; session pause reason: {pause_reason or 'none'}. "
                                     "Ordinary user messages do not resume research. Preserve existing evidence and report the pause.")
-        project_block = {"goal": project["goal"], "control": project["control"], "run_state": run_state,
-                         "pause_reason": pause_reason}
+        project_block = {"goal": project["goal"], "control": project["control"]}
+        project_runtime = {"run_state": run_state, "pause_reason": pause_reason}
         if pause_reason == "awaiting_user" and project["config"].get("pending_exploration_question"):
-            project_block["pending_question"] = project["config"]["pending_exploration_question"]
+            project_runtime["pending_question"] = project["config"]["pending_exploration_question"]
         blocks = [
+            # Render all STABLE_CONTEXT_BLOCKS first so max_chars=12000 truncation
+            # never evicts stable blocks (e.g. ## index, ## frozen_context) and
+            # mutates request.system prefixes.
             ("project", project_block),
-            ("conclusion", self.conclusion_view(db) or (
-                {"contract_status": "not_recorded"} if db.execute(
-                    "SELECT 1 FROM workflow_project WHERE state='complete'"
-                ).fetchone() else None
-            )),
-            ("checkpoint_recovery", checkpoint_info),
             ("role_instructions", OPENCODE_MANUAL_ROLE if profile == "opencode-manual" else (role_override or (_main_role_text(project["config"]) if session and session["role"] == "main" else OPENCODE_AUTO_ROLES.get(session["role"] if session else "", "Follow the assigned research role."))) if profile == "opencode-auto" else {
                 "main": "Coordinate inventory, planning, dispatch, synthesis and continuation. Propose then dispatch node work; full coding and experiments belong to node_core. Do not use research_finish. In manual mode prepare the plan; /research auto enables node execution. If the user requests plan confirmation, submit the complete plan and wait; clarification answers alone do not approve it. Record acceptance criteria in plans/checkpoints and report evidence, gaps and stopping reasons. A successor must declare its actual predecessors and fixed inputs; a handoff failure does not make it a root. Already authorized execution needs no extra confirmation.",
                 "node_core": "Own this node's planning, coding, experiments and analysis. Delegate bounded read-only specialists, publish node findings and use research_finish to end the work segment. Put explicit evidence references, scope and known applicability limits into structured knowledge fields; do not invent missing conditions.",
@@ -1850,6 +1847,12 @@ class MemoryStore:
                 },
             ),
             (
+                "index",
+                {
+                    "query": "Use research_query with query/kind/node_id/cursor to expand project memory."
+                },
+            ),
+            (
                 "task",
                 json.loads(task["context"])
                 if task
@@ -1860,6 +1863,16 @@ class MemoryStore:
                 ),
             ),
             ("specialist_task", self._decode_specialist(specialist) if specialist else None),
+            ("frozen_context", frozen_context),
+            ("method_guidance", guidance_cards),
+            # Volatile blocks follow (routed to the temporary <research_state> tail in tail mode).
+            ("project_runtime", project_runtime),
+            ("conclusion", self.conclusion_view(db) or (
+                {"contract_status": "not_recorded"} if db.execute(
+                    "SELECT 1 FROM workflow_project WHERE state='complete'"
+                ).fetchone() else None
+            )),
+            ("checkpoint_recovery", checkpoint_info),
             (
                 "attempt",
                 {k: attempt[k] for k in ("attempt_id", "node_id", "role", "mode", "state")}
@@ -1876,7 +1889,6 @@ class MemoryStore:
             ("retracted_refs", retracted_refs),
             ("knowledge", knowledge),
             ("questions", questions),
-            ("frozen_context", frozen_context),
             (
                 "checkpoint",
                 {
@@ -1887,14 +1899,7 @@ class MemoryStore:
                 if checkpoint
                 else None,
             ),
-            ("method_guidance", guidance_cards),
             ("recent_node_notes", list(reversed(notes))),
-            (
-                "index",
-                {
-                    "query": "Use research_query with query/kind/node_id/cursor to expand project memory."
-                },
-            ),
         ]
         if policy == "memory-r1-v1":
             from .context_policy import render_context
@@ -1921,7 +1926,11 @@ class MemoryStore:
         from .review_lifecycle import unresolved_challenges
         challenges=unresolved_challenges(db) if db.execute('PRAGMA user_version').fetchone()[0]>=11 else []
         if challenges:
-            blocks.insert(0,('review_challenges',{'total':len(challenges),
+            volatile_pos = next(
+                (i for i, (name, _) in enumerate(blocks) if name == "project_runtime"),
+                len(blocks),
+            )
+            blocks.insert(volatile_pos,('review_challenges',{'total':len(challenges),
                 'items':[{'target':r['target_ref'],'review_event':r['event_id'],'review_ref':json.loads(r['evidence_refs'])[0]} for r in challenges[:4]],
                 'expand':{'collection':'critical_now','kind':'review_challenge'}}))
         rendered: list[str] = []

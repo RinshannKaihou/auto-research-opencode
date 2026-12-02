@@ -67,7 +67,7 @@ const IDLE_LIMIT = 3
 const ACTIVE_TASK = new Set(["starting", "running", "stopping", "unverified"])
 const LIVE_TASK = new Set(["queued", ...ACTIVE_TASK, "waiting"])
 /** Node reports that end a wait; a publication notice is delivered without waking. */
-const WAKING = new Set(["finished", "stopped", "failed", "unknown", "exploration_result"])
+const WAKING = new Set(["finished", "stopped", "failed", "unknown", "paused", "exploration_result"])
 const NOTICE_OUTCOME: Record<string, string> = {
   finished: "已完成",
   stopped: "受阻停止",
@@ -569,7 +569,7 @@ export class Engine {
         await this.continueSession(sessionID, state, "上一轮出错，重试一次。")
       } else {
         this.retried.delete(sessionID)
-        await this.pauseSession(sessionID, "fault", "连续出错，本会话的自动推进已暂停；用 /research auto 继续。")
+        await this.pauseSession(sessionID, "fault", "连续出错，本会话的自动推进已暂停；用 /research auto 继续。", true)
       }
       return
     }
@@ -608,6 +608,7 @@ export class Engine {
         sessionID,
         "no_progress",
         `连续 ${IDLE_LIMIT} 轮没有研究推进，本会话的自动推进已暂停；用 /research auto 继续。`,
+        true,
       )
       return
     }
@@ -658,16 +659,41 @@ export class Engine {
     await this.pauseSession(sessionID, 'fault', error.message)
   }
 
-  private async pauseSession(sessionID: string, reason: string, note: string): Promise<void> {
+  private async pauseSession(sessionID: string, reason: string, note: string, releaseTask = false): Promise<void> {
     await this.call("workflow", sessionID, { action: "session", fields: { pause_reason: reason } })
     await this.say(sessionID, note).catch(() => {})
     const root = this.research.rootOf(sessionID)
     if (root) {
       if (this.research.roleOf(sessionID) === 'node_core') {
+        let releasedTaskID: string | undefined
+        if (releaseTask && (reason === 'fault' || reason === 'no_progress')) {
+          const state = await this.state(sessionID).catch(() => null)
+          const task = state
+            ? (await this.allTasks(sessionID, state.workflow).catch(() => []))
+                .find((item: any) => item.session_id === sessionID && ACTIVE_TASK.has(item.state))
+            : undefined
+          const main = this.mainIn(root)
+          if (task && main) {
+            await this.call('workflow', main, {
+              action: 'task_state',
+              fields: {
+                task_id: task.task_id,
+                state: 'failed',
+                error: `${reason}: ${note}`,
+                fault_pause: true,
+              },
+            }).catch(() => {})
+            releasedTaskID = task.task_id
+          }
+        }
         await this.call('workflow', sessionID, { action: 'notify', fields: {
-          kind: 'paused', key: `paused:${reason}:${this.turns.get(sessionID) ?? randomUUID()}`, summary: note,
+          kind: 'paused',
+          key: `paused:${reason}:${this.turns.get(sessionID) ?? randomUUID()}`,
+          summary: note,
+          ...(releasedTaskID ? { task_id: releasedTaskID } : {}),
         } }).catch(() => {})
         await this.deliver(root).catch(() => {})
+        if (releasedTaskID) await this.schedule(root).catch(() => {})
       }
       this.research.notifyChanged(root)
     }

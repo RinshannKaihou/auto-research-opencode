@@ -613,6 +613,7 @@ class WorkflowStore:
                         raise ConflictError('Only the task owner may change its runtime state')
                     target, prior = fields['state'], task['state']
                     safe = (target == prior or target == 'unverified' and prior in {'starting', 'running', 'waiting', 'stopping'}
+                            or target == 'failed' and prior in {'starting', 'running', 'waiting', 'stopping'} and fields.get('fault_pause') is True
                             or prior == 'queued' and target in {'failed', 'cancelled'}
                             or prior == 'waiting' and target == 'running'
                             or prior == 'starting' and target == 'queued' and launch['state'] == 'ready'
@@ -632,7 +633,8 @@ class WorkflowStore:
                 if fields["state"] in {"failed", "cancelled", "unverified"} and fields["state"] != task["state"]:
                     self.exploration_record_result(db, task["node_id"],
                         f"task:{task['task_id']}:{fields['state']}", fields["state"], None,
-                        {"task_id": task["task_id"], "error": fields.get("error")})
+                        {"task_id": task["task_id"], "error": fields.get("error"),
+                         **({"reason": "fault_pause"} if fields.get("fault_pause") else {})})
             elif action == "task_retry":
                 task = db.execute(
                     "SELECT * FROM exploration_tasks WHERE task_id=?", (fields["task_id"],)

@@ -1,0 +1,172 @@
+"""PR-2 Tasks 1.4 & 1.5: Stable context block ordering and fault_pause task transition."""
+from __future__ import annotations
+
+import json
+import pytest
+
+from auto_research.errors import ConflictError
+from auto_research.native_store import NativeStore
+from auto_research.service import NativeService
+
+STABLE_BLOCKS = {
+    "role_instructions",
+    "control_instructions",
+    "identity",
+    "project",
+    "task",
+    "specialist_task",
+    "frozen_context",
+    "method_guidance",
+    "index",
+}
+
+
+def _split_blocks(text: str) -> tuple[dict[str, str], dict[str, str]]:
+    body = text[len("Research context:\n") :] if text.startswith("Research context:\n") else text
+    stable: dict[str, str] = {}
+    volatile: dict[str, str] = {}
+    for chunk in body.split("\n\n"):
+        if not chunk.startswith("## "):
+            continue
+        name, _, content = chunk.partition("\n")
+        block = name[3:].strip()
+        if block in STABLE_BLOCKS:
+            stable[block] = content
+        else:
+            volatile[block] = content
+    return stable, volatile
+
+
+def test_stable_prefix_invariant_across_pause_reason_and_12k_pressure(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    store = NativeStore(root)
+    store.initialize("Prove theorem under 12k budget pressure", "init")
+    store.associate("host", "ses_main", "assoc")
+    store.workflow("host", "ses_main", "register", {"role": "main", "cwd": str(root)}, "reg")
+    store.workflow("host", "ses_main", "run", {"state": "running"}, "run")
+    store.focus("host", "ses_main", None, "planner", "auto", "focus")
+
+    # Add method guidance + heavy notes + heavy knowledge to exceed 12,000 chars.
+    store.guidance_register(
+        {"path": "guide.md", "version": "v1", "content": "# Method\nAlways verify lemmas.\n"},
+        "guide-1",
+    )
+    (root / "proof.md").write_text("evidence body", encoding="utf-8")
+    pub = store.publish_metadata(
+        "host",
+        "ses_main",
+        "partial",
+        "Initial evidence",
+        [],
+        [{"item_id": "proof", "kind": "report", "source_path": "proof.md"}],
+        "pub-1",
+    )
+    for i in range(25):
+        store.record_knowledge(
+            {
+                "kind": "observation",
+                "statement": f"Detailed observation {i}: " + ("math derivation " * 30),
+                "visibility": "project",
+                "evidence_refs": [f"pub/{pub['publication_id']}#proof"],
+            },
+            f"k-{i}",
+        )
+        store.note("host", "ses_main", f"Progress note {i}: " + ("details " * 40), "progress", f"n-{i}")
+
+    ctx_running = store.context_shadow("host", "ses_main", max_chars=12000, profile="opencode-auto")["memory-v2"]["text"]
+    stable_running, volatile_running = _split_blocks(ctx_running)
+
+    # All core stable blocks must survive 12k pressure and never be evicted.
+    for required in ("project", "role_instructions", "control_instructions", "identity", "index", "method_guidance"):
+        assert required in stable_running, f"Stable block {required} was evicted under 12k pressure"
+    assert "run_state" not in json.loads(stable_running["project"])
+    assert "pause_reason" not in json.loads(stable_running["project"])
+    assert json.loads(volatile_running["project_runtime"])["run_state"] == "running"
+    assert json.loads(volatile_running["project_runtime"])["pause_reason"] is None
+
+    # Flip pause_reason to 'wait' and back: stable prefix must remain byte-identical!
+    store.workflow("host", "ses_main", "session", {"pause_reason": "wait"}, "pause-wait")
+    shadow_wait = store.context_shadow("host", "ses_main", max_chars=12000, profile="opencode-auto")
+    stable_wait, volatile_wait = _split_blocks(shadow_wait["memory-v2"]["text"])
+
+    assert stable_wait == stable_running
+    assert json.loads(volatile_wait["project_runtime"])["pause_reason"] == "wait"
+
+    # Also verify memory-r1-v1 preserves project_runtime separately from project.
+    stable_r1, volatile_r1 = _split_blocks(shadow_wait["memory-r1-v1"]["text"])
+    assert "project" in stable_r1
+    assert "run_state" not in json.loads(stable_r1["project"])
+    assert json.loads(volatile_r1["project_runtime"])["pause_reason"] == "wait"
+
+
+def test_fault_pause_task_transition_requires_explicit_flag(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    service = NativeService(tmp_path / "registry.sqlite3")
+
+    def call(sid, method, op, **kwargs):
+        resp = service.handle(
+            {
+                "transport_id": op,
+                "operation_id": op,
+                "host_id": "opencode",
+                "session_id": sid,
+                "method": method,
+                **kwargs,
+            }
+        )
+        assert resp["ok"], resp
+        return resp["value"]
+
+    call("ses_main", "open", "open-1", root=str(root), cwd=str(root), goal="Fault pause test")
+    call("ses_main", "workflow", "run-1", action="run", fields={"state": "running"})
+    node = call("ses_main", "propose", "prop-1", question="Q1", why_now="w", plan="p", root_reason="r")
+    task = call("ses_main", "workflow", "enq-1", action="task", fields={"node_id": node["node_id"]})
+    store = NativeStore(root)
+
+    # Simulate a launched running task with a durable node_launch intent.
+    with store._connection() as db:
+        db.execute(
+            "INSERT INTO workflow_intents VALUES(?,?,?,?,?,?)",
+            (
+                f"launch:{task['task_id']}:1",
+                "node_launch",
+                "ses_node1",
+                "submitted",
+                json.dumps({"task_id": task["task_id"], "launch_no": 1, "reservation_id": "res-1"}),
+                "2026-12-02T00:00:00+00:00",
+            ),
+        )
+        db.execute(
+            "UPDATE exploration_tasks SET state='running', session_id='ses_node1' WHERE task_id=?",
+            (task["task_id"],),
+        )
+
+    # Without fault_pause=True, direct running -> failed must still be rejected.
+    with pytest.raises(ConflictError):
+        call(
+            "ses_main",
+            "workflow",
+            "bad-fail",
+            action="task_state",
+            fields={"task_id": task["task_id"], "state": "failed", "error": "should fail"},
+        )
+
+    # With fault_pause=True, running -> failed succeeds cleanly and releases the slot.
+    call(
+        "ses_main",
+        "workflow",
+        "ok-fail",
+        action="task_state",
+        fields={
+            "task_id": task["task_id"],
+            "state": "failed",
+            "error": "fault: output-limit",
+            "fault_pause": True,
+        },
+    )
+    with store._read() as db:
+        row = db.execute("SELECT state, error FROM exploration_tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+    assert row["state"] == "failed"
+    assert "output-limit" in (row["error"] or "")
