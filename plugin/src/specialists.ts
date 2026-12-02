@@ -132,6 +132,10 @@ export function permissionsFor(tools: readonly string[]): PermissionRule[] {
   return rules
 }
 
+function isSpecialistRef(ref: string): boolean {
+  return ref.startsWith("spec/") || /^(?:pub\/)?S-[0-9a-f]{12,}(?:#.*)?$/i.test(ref)
+}
+
 /** The task as the ledger stores it and the specialist reads it. */
 export function taskText(task: SpecialistTask): string {
   const inputs = task.inputs ?? []
@@ -141,10 +145,10 @@ export function taskText(task: SpecialistTask): string {
     materials = "无"
   } else if (task.context_mode === "blind") {
     materials = `${inputs.map((_, index) => `input-${index + 1}`).join("、")}（用 research_read_input 按编号分段读取）`
-  } else if (inputs.some((ref) => ref.startsWith("spec/"))) {
+  } else if (inputs.some((ref) => isSpecialistRef(ref))) {
     materials = inputs
       .map((ref, index) =>
-        ref.startsWith("spec/")
+        isSpecialistRef(ref)
           ? `input-${index + 1}（${ref}，用 research_read_input 按编号分段读取）`
           : `${ref}（用 research_query 读取）`,
       )

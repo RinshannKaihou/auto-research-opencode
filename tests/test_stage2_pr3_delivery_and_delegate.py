@@ -185,3 +185,106 @@ def test_publish_is_deliverable_and_export_to_integrates_with_timeout_and_blind_
     assert stopped["timeout_delivery"]["formal_concluded"] is False
     with store._read() as db:
         assert db.execute("SELECT COUNT(*) FROM project_conclusions").fetchone()[0] == 0
+
+    # Partial export_to without is_deliverable selects display.primary_item_id and does NOT overwrite current_deliverable_ref,
+    # while ambiguous multi-file export without primary_item_id/report_item_id raises ValidationError.
+    (root / "extra.py").write_text("print(1)\n", encoding="utf-8")
+    (root / "note.md").write_text("Detailed note body", encoding="utf-8")
+    with pytest.raises(ValidationError, match="Ambiguous multi-file publication"):
+        call(
+            "publish",
+            session_id="ses_n1",
+            status="partial",
+            summary="Ambiguous multi-file export",
+            items=[
+                {"item_id": "extra", "kind": "data", "source_path": "extra.py"},
+                {"item_id": "note", "kind": "report", "source_path": "note.md"},
+            ],
+            export_to="side_copy.md",
+        )
+    partial_exp = call(
+        "publish",
+        session_id="ses_n1",
+        status="partial",
+        summary="Explicit primary_item_id export",
+        items=[
+            {"item_id": "extra", "kind": "data", "source_path": "extra.py"},
+            {"item_id": "note", "kind": "report", "source_path": "note.md"},
+        ],
+        display={"title": "Note", "overview": "Note", "primary_item_id": "note"},
+        export_to="side_copy.md",
+    )
+    assert "deliverable_ref" not in partial_exp
+    assert (root / "side_copy.md").read_text(encoding="utf-8") == "Detailed note body"
+    with store._read() as db:
+        assert store._project(db)["config"]["current_deliverable_ref"] == expected_ref
+
+
+def test_evidence_v1_conclude_export_to_and_rollback_safety(tmp_path: Path):
+    """evidence-v1 conclude accepts export_to, and DB rollback never overwrites the existing target file."""
+    from unittest.mock import patch
+    from test_context_policy import completed
+    from test_evidence_conclusion import deliver_draft, fields as ev_fields
+
+    # 1. evidence-v1 conclude with export_to succeeds and exports the bound report byte-identically
+    ev_dir = tmp_path / "ev"
+    ev_dir.mkdir()
+    host, _, _, _, claim, _ = completed.__wrapped__(ev_dir)
+    host.call("conclusion_contract", contract="evidence-v1")
+    page = host.call("query", collection="evidence", refs=[claim["ref"]])
+    draft = host.call("conclusion_prepare", model_call=True, fields={**ev_fields([claim["ref"]]), "snapshot_id": page["snapshot_id"]})
+    (host.root / "final_ms.md").write_text("Final evidence-v1 manuscript", encoding="utf-8")
+    pub = host.call(
+        "publish",
+        model_call=True,
+        status="complete",
+        summary="Bound report",
+        gaps=[],
+        items=[{"item_id": "report", "kind": "report", "source_path": "final_ms.md"}],
+        knowledge_refs=[claim["ref"]],
+        draft_id=draft["draft_id"],
+        report_item_id="report",
+    )
+    receipts = deliver_draft(host, draft["draft_id"])
+    res = host.call(
+        "conclude",
+        fields={"summary": "Done", "final_ref": f"pub/{pub['publication_id']}#report", "draft_id": draft["draft_id"], "export_to": "answer.md"},
+        delivery_receipts=receipts,
+        plugin_instance_id="plugin-1",
+    )
+    assert res["outcome"] == "answered"
+    assert res["exported"]["exact_match"] is True
+    assert (host.root / "answer.md").read_text(encoding="utf-8") == "Final evidence-v1 manuscript"
+
+    # 2. Simulated DB storage failure during commit leaves existing target file completely untouched
+    rb_dir = tmp_path / "rb"
+    rb_dir.mkdir()
+    svc, root, call = _setup(rb_dir)
+    call("focus", node_id=None, role="planner", mode="manual")
+    (root / "new_ans.md").write_text("NEW DRAFT", encoding="utf-8")
+    pub2 = call("publish", status="complete", summary="Done", items=[{"item_id": "report", "kind": "report", "source_path": "new_ans.md"}])
+    (root / "answer.md").write_text("PREVIOUS VERIFIED", encoding="utf-8")
+    store = svc.stores[str(root.resolve())]
+    orig_event = store._event
+
+    def _boom(db, kind, *args, **kwargs):
+        if kind == "project.concluded":
+            raise OSError("simulated storage failure")
+        return orig_event(db, kind, *args, **kwargs)
+
+    with patch.object(store, "_event", _boom):
+        with pytest.raises(OSError, match="simulated storage failure"):
+            call(
+                "conclude",
+                fields={
+                    "summary": "Done",
+                    "final_ref": f"pub/{pub2['publication_id']}#report",
+                    "export_to": "answer.md",
+                    "outcome": "answered",
+                    "gaps": [],
+                    "review": {"status": "unreviewed", "refs": [], "limitations": ["self"]},
+                },
+            )
+    with store._read() as db:
+        assert db.execute("SELECT COUNT(*) FROM project_conclusions").fetchone()[0] == 0
+    assert (root / "answer.md").read_text(encoding="utf-8") == "PREVIOUS VERIFIED"

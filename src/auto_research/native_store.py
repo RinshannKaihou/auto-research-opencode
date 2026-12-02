@@ -1260,28 +1260,51 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
                     it for it in normalized
                     if it.get("kind") != DISPLAY_KIND and it.get("object_kind") == "file" and it.get("object_version")
                 ]
+                display_primary_id = None
+                for it in normalized:
+                    if it.get("kind") == DISPLAY_KIND and isinstance(it.get("content"), dict):
+                        pid_val = it["content"].get("primary_item_id")
+                        if isinstance(pid_val, str) and pid_val.strip():
+                            display_primary_id = pid_val.strip()
+                            break
                 chosen = None
                 if report_item_id:
                     chosen = next((it for it in file_candidates if it["item_id"] == report_item_id), None)
-                if chosen is None and file_candidates:
+                if chosen is None and display_primary_id:
+                    chosen = next((it for it in file_candidates if it["item_id"] == display_primary_id), None)
+                if chosen is None and len(file_candidates) == 1:
                     chosen = file_candidates[0]
                 if chosen is None:
-                    if export_to is not None:
-                        raise ValidationError("export_to requires at least one frozen file item in this publication")
+                    if not file_candidates:
+                        if export_to is not None:
+                            raise ValidationError("export_to requires at least one frozen file item in this publication")
+                    else:
+                        avail = [it["item_id"] for it in file_candidates]
+                        raise ValidationError(
+                            f"Ambiguous multi-file publication for export/deliverable (available: {avail}); "
+                            "specify display.primary_item_id or report_item_id"
+                        )
                 else:
-                    deliverable_ref = f"pub/{publication_id}#{chosen['item_id']}"
+                    chosen_ref = f"pub/{publication_id}#{chosen['item_id']}"
                     if export_to is not None:
                         from . import artifact_ops
-                        exported = artifact_ops.export_frozen_file(
-                            db, self.root, export_root or self.root, deliverable_ref, export_to.strip(), overwrite=True
-                        )
-                        value["exported"] = exported
-                    proj_row = db.execute("SELECT config FROM project LIMIT 1").fetchone()
-                    if proj_row is not None:
-                        cfg = json.loads(proj_row["config"])
-                        cfg["current_deliverable_ref"] = deliverable_ref
-                        db.execute("UPDATE project SET config=?", (_json(cfg),))
-                    value["deliverable_ref"] = deliverable_ref
+                        from .artifacts import ArtifactError
+                        _, _, dst = artifact_ops._validate_target_path(export_root or self.root, export_to.strip())
+                        if dst.exists() and dst.is_dir():
+                            raise ArtifactError(f"Target path is a directory: {export_to.strip()}")
+                        artifact_ops._read_frozen_file(db, self.root, chosen_ref)
+                        pending_export["ref"] = chosen_ref
+                        pending_export["target"] = export_to.strip()
+                    if is_deliverable:
+                        proj_row = db.execute("SELECT config FROM project LIMIT 1").fetchone()
+                        gen_row = db.execute("SELECT generation FROM workflow_project WHERE id=1").fetchone()
+                        cur_gen = gen_row["generation"] if gen_row else 0
+                        if proj_row is not None:
+                            cfg = json.loads(proj_row["config"])
+                            cfg["current_deliverable_ref"] = chosen_ref
+                            cfg["current_deliverable_generation"] = cur_gen
+                            db.execute("UPDATE project SET config=?", (_json(cfg),))
+                        value["deliverable_ref"] = chosen_ref
             if status == "complete":
                 # R25: checked and stored inside the publishing transaction, so
                 # the receipt names the exact ledger position it was taken at.
@@ -1316,7 +1339,16 @@ class NativeStore(EvidenceConclusionStore, ExplorationStore, ControllerStore, Ad
             self.queue_review_in_tx(db, "publication", f"pub/{publication_id}", attempt["node_id"])
             return value
 
-        return self._mutate("publish", payload, request_id, work)
+        pending_export: dict[str, str] = {}
+        result = self._mutate("publish", payload, request_id, work)
+        if pending_export:
+            from . import artifact_ops
+            with self._read() as db:
+                exported = artifact_ops.export_frozen_file(
+                    db, self.root, export_root or self.root, pending_export["ref"], pending_export["target"], overwrite=True
+                )
+            result = {**result, "exported": exported}
+        return result
 
     def relate(
         self, source_ref: str, target_ref: str, label: str, note: str, request_id: str,

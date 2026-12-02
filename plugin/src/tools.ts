@@ -594,7 +594,7 @@ export function narrowModeTools(
   if (tools.research_propose && !opts.explorationActive) {
     const spec = TOOLS.find((t) => t.name === "research_propose")!.parameters
     tools.research_propose.input = parameters(
-      Object.fromEntries(Object.entries(spec).filter(([key]) => key !== "inputs" && key !== "purpose")),
+      Object.fromEntries(Object.entries(spec).filter(([key]) => key !== "purpose")),
     )
   }
   if (tools.research_relate && !opts.evidenceContract) {
