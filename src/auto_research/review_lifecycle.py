@@ -730,16 +730,13 @@ class ReviewStore:
                     filters['scope_owner'] = node_owner
                 if 'target_ref' in filters and isinstance(filters['target_ref'], str):
                     filters['target_ref'] = frozen_refs.canonicalize_ref(filters['target_ref'])
-            cursor_reset = False
             if cursor:
                 if cursor['project_id'] != project or cursor['collection'] != collection:
                     raise ValidationError('read_view_changed: review cursor belongs to another project/collection')
                 cur_filters = dict(cursor.get('filters') or {})
-                if not filters:
-                    filters = cur_filters
-                elif filters != cur_filters:
-                    cursor = None
-                    cursor_reset = True
+                if filters and filters != cur_filters:
+                    raise ValidationError('read_view_changed: review filters changed')
+                filters = cur_filters
             allowed = (
                 {'node_id', 'trigger_kind'}
                 if collection == 'review_candidates'
@@ -788,9 +785,6 @@ class ReviewStore:
                         if key in value:
                             value[key] = json.loads(value[key])
                 items.append(value)
-            result = {'available':True, 'items':items, 'total':len(rows), 'cursor':
+            return {'available':True, 'items':items, 'total':len(rows), 'cursor':
                 {'project_id':project,'collection':collection,'filters':filters,'fingerprint':fingerprint,'offset':offset+limit}
                 if offset+limit<len(rows) else None}
-            if cursor_reset:
-                result['cursor_reset'] = True
-            return result
