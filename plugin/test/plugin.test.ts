@@ -5065,15 +5065,16 @@ describe('tail wait completion', () => {
       const request = modelRequest(node)
       request.messages = history as any
       await host.hooks.get('context')!(request)
-      expect(request.messages).toBe(history)
       expect(JSON.stringify(history)).toBe(snapshot)
-      expect(Object.keys(request.tools)).toHaveLength(0)
-      expect(systemText(request)).toContain('A research finish was accepted')
-      expect(systemText(request)).toContain('after this execution ends')
-      expect(systemText(request)).toContain('## recent_node_notes')
-      expect(JSON.stringify(request.messages)).not.toContain('<research_state>')
-      expect(cacheHints(request)).toHaveLength(0)
+      expect(Object.keys(request.tools)).toContain('research_query')
+      expect(lastMessageText(request)).toContain('<research_state>')
+      expect(lastMessageText(request)).toContain('A research finish was accepted')
+      expect(lastMessageText(request)).toContain('after this execution ends')
+      expect(systemText(request)).not.toContain('A research finish was accepted')
+      expect(cacheHints(request)).toHaveLength(1)
     }
+    await expect(host.hooks.get('tool.execute.before')!({ tool: 'research_query', sessionID: node, id: 'fin-block', input: {} }))
+      .rejects.toThrow('no further tool calls are allowed')
     const before = await host.command('status', 'ses_main')
     expect(before.state.workflow.tasks.find((task: any) => task.session_id === node).state).toBe('running')
     expect(host.said('ses_main').some((item) => item.text.includes('节点 X-001'))).toBe(false)
@@ -5086,6 +5087,7 @@ describe('tail wait completion', () => {
     const request = modelRequest(node)
     await host.hooks.get('context')!(request)
     expect(systemText(request)).not.toContain('A research finish was accepted')
+    expect(lastMessageText(request)).not.toContain('A research finish was accepted')
   })
 
   test('a rejected node finish and transcript alone cannot latch finishing', async () => {
@@ -5125,8 +5127,10 @@ describe('tail wait completion', () => {
     const second = await load({ placement: 'tail' })
     const request = modelRequest(node)
     await second.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A research finish was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A research finish was accepted')
+    await expect(second.hooks.get('tool.execute.before')!({ tool: 'research_query', sessionID: node, id: 'rebind-block', input: {} }))
+      .rejects.toThrow('no further tool calls are allowed')
   })
 
   test('system mode discards a node finish marker and tail rebind cannot resurrect it', async () => {
@@ -5165,23 +5169,23 @@ describe('tail wait completion', () => {
 
     await host.hooks.get('context')!(request)
 
-    expect(request.messages).toBe(history)
     expect(JSON.stringify(history)).toBe(snapshot)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(lastMessageText(request)).toBe('')
-    expect(request.messages.some((message: any) => JSON.stringify(message).includes('<research_state>'))).toBe(false)
-    expect(systemText(request)).toContain('A research wait was accepted')
-    expect(systemText(request)).toContain('Do not call tools')
-    expect(systemText(request)).toContain('## recent_node_notes')
-    expect(systemText(request)).toContain('## checkpoint_recovery')
-    expect(cacheHints(request)).toHaveLength(0)
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request).startsWith('<research_state>')).toBe(true)
+    expect(lastMessageText(request)).toContain('A research wait was accepted')
+    expect(lastMessageText(request)).toContain('Do not call tools')
+    expect(lastMessageText(request)).toContain('## checkpoint_recovery')
+    expect(systemText(request)).not.toContain('A research wait was accepted')
+    expect(cacheHints(request)).toHaveLength(1)
+    await expect(host.hooks.get('tool.execute.before')!({ tool: 'research_query', sessionID: 'ses_main', id: 'wait-block', input: {} }))
+      .rejects.toThrow('no further tool calls are allowed')
 
     // A repeated preparation for the same active execution is still finishing.
     const repeated = modelRequest('ses_main')
     repeated.messages = [waitResult(task.task_id)] as any
     await host.hooks.get('context')!(repeated)
-    expect(Object.keys(repeated.tools)).toHaveLength(0)
-    expect(systemText(repeated)).toContain('A research wait was accepted')
+    expect(Object.keys(repeated.tools)).toContain('research_query')
+    expect(lastMessageText(repeated)).toContain('A research wait was accepted')
 
     // A verified terminal transition clears the marker even before a new execution.
     host.turn.end('ses_main')
@@ -5190,6 +5194,7 @@ describe('tail wait completion', () => {
     await host.hooks.get('context')!(afterEnd)
     expect(Object.keys(afterEnd.tools)).toContain('research_query')
     expect(systemText(afterEnd)).not.toContain('A research wait was accepted')
+    expect(lastMessageText(afterEnd)).not.toContain('A research wait was accepted')
 
     // A later execution gets the normal placement too.
     host.turn.start('ses_main')
@@ -5199,6 +5204,7 @@ describe('tail wait completion', () => {
     expect(Object.keys(next.tools)).toContain('research_query')
     expect(lastMessageText(next).startsWith('<research_state>')).toBe(true)
     expect(systemText(next)).not.toContain('A research wait was accepted')
+    expect(lastMessageText(next)).not.toContain('A research wait was accepted')
   })
 
   test('a failed wait does not latch a finishing request', async () => {
@@ -5236,8 +5242,8 @@ describe('tail wait completion', () => {
     expect(JSON.stringify(history)).toBe(snapshot)
     expect(JSON.stringify(request.messages)).toContain('nodes')
     expect(JSON.stringify(request.messages)).toContain('waiting')
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A research wait was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A research wait was accepted')
   })
 
   test('a late wait result from an older execution cannot finish a newer execution', async () => {
@@ -5277,9 +5283,9 @@ describe('tail wait completion', () => {
     const request = modelRequest('ses_main')
     request.messages = [waitResult(task.task_id)] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A research wait was accepted')
-    expect(request.messages.some((message: any) => JSON.stringify(message).includes('<research_state>'))).toBe(false)
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A research wait was accepted')
+    expect(lastMessageText(request).startsWith('<research_state>')).toBe(true)
   })
 
   test('a warm rebind keeps the accepted wait for the same execution', async () => {
@@ -5290,8 +5296,8 @@ describe('tail wait completion', () => {
     request.messages = [waitResult(task.task_id)] as any
 
     await second.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A research wait was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A research wait was accepted')
 
     second.turn.end('ses_main')
     second.turn.start('ses_main')
@@ -5342,8 +5348,8 @@ describe('tail wait completion', () => {
     const request = modelRequest('ses_main')
     request.messages = [waitResult(task.task_id)] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A research wait was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A research wait was accepted')
 
     host.turn.end('ses_main')
     await until(() => host.said('ses_main').filter((item) => item.resume && item.text.includes('等待的节点有了结果')).length === 1,
@@ -5355,7 +5361,7 @@ describe('tail wait completion', () => {
     expect(lastMessageText(after)).toContain('pub/P-001')
   })
 
-  test('the finishing request keeps an evidence warning in the system prompt', async () => {
+  test('the finishing request keeps an evidence warning in the volatile tail while preserving prefix cache', async () => {
     const host = await load({ placement: 'tail' })
     const task = await acceptedWait(host)
     const spy = spyOn(Research.prototype, 'observeEvidence').mockResolvedValue(['timeout'])
@@ -5363,9 +5369,10 @@ describe('tail wait completion', () => {
       const request = modelRequest('ses_main')
       request.messages = [waitResult(task.task_id)] as any
       await host.hooks.get('context')!(request)
-      expect(Object.keys(request.tools)).toHaveLength(0)
-      expect(systemText(request)).toContain('Evidence delivery was not fully confirmed (timeout).')
-      expect(request.messages.some((message: any) => JSON.stringify(message).includes('<research_state>'))).toBe(false)
+      expect(Object.keys(request.tools)).toContain('research_query')
+      expect(lastMessageText(request)).toContain('Evidence delivery was not fully confirmed (timeout).')
+      expect(lastMessageText(request)).toContain('A research wait was accepted')
+      expect(systemText(request)).not.toContain('Evidence delivery was not fully confirmed')
     } finally { spy.mockRestore() }
   })
 
@@ -5413,9 +5420,9 @@ describe('tail wait completion', () => {
       const request = modelRequest(node)
       request.messages = finishHistory() as any
       await host.hooks.get('context')!(request)
-      expect(Object.keys(request.tools)).toHaveLength(0)
-      expect(systemText(request)).toContain('A research finish was accepted')
-      expect(systemText(request)).toContain('after this execution ends')
+      expect(Object.keys(request.tools)).toContain('research_query')
+      expect(lastMessageText(request)).toContain('A research finish was accepted')
+      expect(lastMessageText(request)).toContain('after this execution ends')
       const status = await host.command('status', 'ses_main')
       expect(status.state.workflow.tasks.find((task: any) => task.session_id === node).state).toBe('running')
       expect(host.said('ses_main').some((item) => item.text.includes('节点 X-001'))).toBe(false)
@@ -5573,8 +5580,8 @@ describe('tail wait completion', () => {
       const request = modelRequest('ses_main')
       request.messages = [waitResult(task.task_id)] as any
       await host.hooks.get('context')!(request)
-      expect(systemText(request)).toContain('A research wait was accepted')
-      expect(Object.keys(request.tools)).toHaveLength(0)
+      expect(lastMessageText(request)).toContain('A research wait was accepted')
+      expect(Object.keys(request.tools)).toContain('research_query')
       expect(JSON.stringify(request.system)).not.toContain('new user instruction')
       expect(JSON.stringify(request.messages)).not.toContain('new user instruction')
       expect(notes).toHaveLength(0)
@@ -5625,7 +5632,7 @@ describe('tail wait completion', () => {
       const request = modelRequest(node)
       request.messages = finishHistory() as any
       await host.hooks.get('context')!(request)
-      expect(systemText(request)).toContain('A research finish was accepted')
+      expect(lastMessageText(request)).toContain('A research finish was accepted')
       expect(JSON.stringify(request.messages)).not.toContain('arrived in the window')
     } finally { spy.mockRestore() }
   })
@@ -5675,8 +5682,8 @@ describe('tail wait completion', () => {
     const request = modelRequest('ses_main')
     request.messages = [waitResult(task.task_id)] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A research wait was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A research wait was accepted')
     // The successful sibling's marker survives the request and its sibling's failure.
     expect(currentMarker('ses_main')).toBe(marker)
     expect(marker.waiting).toEqual([task.task_id])
@@ -5792,7 +5799,7 @@ describe('tail wait completion', () => {
       const request = modelRequest('ses_main')
       request.messages = [waitResult(task.task_id)] as any
       await host.hooks.get('context')!(request)
-      expect(systemText(request)).toContain('A research wait was accepted')
+      expect(lastMessageText(request)).toContain('A research wait was accepted')
       expect(JSON.stringify(request.messages)).not.toContain('note.txt')
     } finally { spy.mockRestore() }
   })
@@ -5855,9 +5862,9 @@ describe('tail wait completion', () => {
       { role: 'user', id: 'msg_node_window', content: [{ type: 'text', text: 'node input in the window' }] },
     ] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A user message arrived while this terminal action was still pending')
-    expect(systemText(request)).not.toContain('A research finish was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A user message arrived while this terminal action was still pending')
+    expect(lastMessageText(request)).not.toContain('A research finish was accepted')
     expect(currentMarker(node)).toBe(marker)
   })
 
@@ -5890,8 +5897,8 @@ describe('tail wait completion', () => {
       { role: 'user', id: 'msg_prepared_later', content: [{ type: 'text', text: 'not yet delivered' }] },
     ] as any
     await host.hooks.get('context')!(finishing)
-    expect(systemText(finishing)).toContain('A user message arrived while this terminal action was still pending')
-    expect(systemText(finishing)).not.toContain('A research wait was accepted')
+    expect(lastMessageText(finishing)).toContain('A user message arrived while this terminal action was still pending')
+    expect(lastMessageText(finishing)).not.toContain('A research wait was accepted')
   })
 
   test('a marker without an input boundary is handled conservatively', async () => {
@@ -5910,16 +5917,16 @@ describe('tail wait completion', () => {
       { role: 'user', id: 'msg_legacy_new', content: [{ type: 'text', text: 'message after the upgrade' }] },
     ] as any
     await host.hooks.get('context')!(withInput)
-    expect(Object.keys(withInput.tools)).toHaveLength(0)
-    expect(systemText(withInput)).toContain('A user message arrived while this terminal action was still pending')
-    expect(systemText(withInput)).not.toContain('A research finish was accepted')
+    expect(Object.keys(withInput.tools)).toContain('research_query')
+    expect(lastMessageText(withInput)).toContain('A user message arrived while this terminal action was still pending')
+    expect(lastMessageText(withInput)).not.toContain('A research finish was accepted')
 
     // Without any real user input there is nothing to answer: the normal
     // finishing instruction remains correct.
     const withoutInput = modelRequest(node)
     withoutInput.messages = finishHistory() as any
     await host.hooks.get('context')!(withoutInput)
-    expect(systemText(withoutInput)).toContain('A research finish was accepted')
+    expect(lastMessageText(withoutInput)).toContain('A research finish was accepted')
     expect(currentMarker(node)).toBe(legacy)
   })
 
@@ -5937,9 +5944,9 @@ describe('tail wait completion', () => {
       { role: 'user', id: 'msg_queue_0', content: [{ type: 'text', text: 'queued instruction 0' }] },
     ] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A user message arrived while this terminal action was still pending')
-    expect(systemText(request)).not.toContain('A research wait was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A user message arrived while this terminal action was still pending')
+    expect(lastMessageText(request)).not.toContain('A research wait was accepted')
   })
 
   test('a synthetic wake is not mistaken for a new user input', async () => {
@@ -5949,9 +5956,9 @@ describe('tail wait completion', () => {
     request.messages = [waitResult(task.task_id),
       { role: 'user', id: 'msg_research_wake', content: [{ type: 'text', text: '【Research 自动推进】等待的节点有了结果' }] }] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A research wait was accepted')
-    expect(systemText(request)).not.toContain('A user message arrived while this terminal action was still pending')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A research wait was accepted')
+    expect(lastMessageText(request)).not.toContain('A user message arrived while this terminal action was still pending')
   })
 
   test('a terminal call generated after the input was visible does not answer it again', async () => {
@@ -5971,9 +5978,9 @@ describe('tail wait completion', () => {
     const finishing = modelRequest('ses_main')
     finishing.messages = step.messages
     await host.hooks.get('context')!(finishing)
-    expect(Object.keys(finishing.tools)).toHaveLength(0)
-    expect(systemText(finishing)).toContain('A research wait was accepted')
-    expect(systemText(finishing)).not.toContain('A user message arrived while this terminal action was still pending')
+    expect(Object.keys(finishing.tools)).toContain('research_query')
+    expect(lastMessageText(finishing)).toContain('A research wait was accepted')
+    expect(lastMessageText(finishing)).not.toContain('A user message arrived while this terminal action was still pending')
   })
 
   test('a delivered attachment-only prompt also replaces the finishing instruction', async () => {
@@ -5986,9 +5993,9 @@ describe('tail wait completion', () => {
     request.messages = [waitResult(task.task_id),
       { role: 'user', id: 'msg_attachment_step', content: [{ type: 'attachment', name: 'note.txt' }] }] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A user message arrived while this terminal action was still pending')
-    expect(systemText(request)).not.toContain('A research wait was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A user message arrived while this terminal action was still pending')
+    expect(lastMessageText(request)).not.toContain('A research wait was accepted')
     expect((lifecycleState('ses_main').queuedGuidance.get('ses_main') ?? [])).toHaveLength(0)
   })
 
@@ -6005,9 +6012,9 @@ describe('tail wait completion', () => {
     request.messages = [waitResult(task.task_id),
       { role: 'user', id: 'msg_late_step', content: [{ type: 'text', text: 'late instruction' }] }] as any
     await host.hooks.get('context')!(request)
-    expect(Object.keys(request.tools)).toHaveLength(0)
-    expect(systemText(request)).toContain('A user message arrived while this terminal action was still pending')
-    expect(systemText(request)).not.toContain('A research wait was accepted')
+    expect(Object.keys(request.tools)).toContain('research_query')
+    expect(lastMessageText(request)).toContain('A user message arrived while this terminal action was still pending')
+    expect(lastMessageText(request)).not.toContain('A research wait was accepted')
     // The barrier is unchanged: the accepted wait keeps its identity and content.
     expect(currentMarker('ses_main')).toBe(marker)
     expect(marker.execution).toBe(lifecycleState('ses_main').turns.get('ses_main'))
@@ -6039,12 +6046,233 @@ describe('tail wait completion', () => {
         { role: 'user', id: 'msg_generation_window', content: [{ type: 'text', text: 'generation window input' }] },
       ] as any
       await host.hooks.get('context')!(request)
-      expect(Object.keys(request.tools)).toHaveLength(0)
-      expect(systemText(request)).toContain('A user message arrived while this terminal action was still pending')
-      expect(systemText(request)).not.toContain('A research wait was accepted')
+      expect(Object.keys(request.tools)).toContain('research_query')
+      expect(lastMessageText(request)).toContain('A user message arrived while this terminal action was still pending')
+      expect(lastMessageText(request)).not.toContain('A research wait was accepted')
       // A repeated preparation does not consume the new input.
       expect(currentMarker('ses_main')).toBe(marker)
     }
+  })
+
+  test('PR-2 1.4: finishing turn preserves byte-identical system prompt and tools, enforces finishingGuard, and clears on failure', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'prefix invariance fixture' })
+    host.turn.start('ses_main')
+    await host.call('research_propose', 'ses_main', { question: 'Q?', why_now: 'w', plan: 'p', root_reason: 'r' })
+    const task = await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+
+    const before = modelRequest('ses_main')
+    await host.hooks.get('context')!(before)
+    const beforeSystem = systemText(before)
+    const beforeTools = Object.keys(before.tools).sort()
+
+    await host.call('research_wait', 'ses_main', { task_ids: [task.task_id] })
+    const during = modelRequest('ses_main')
+    during.messages = [waitResult(task.task_id)] as any
+    await host.hooks.get('context')!(during)
+
+    // Exact prefix & tools invariance across pause_reason='wait' transition.
+    expect(systemText(during)).toBe(beforeSystem)
+    expect(Object.keys(during.tools).sort()).toEqual(beforeTools)
+    expect(lastMessageText(during)).toContain('A research wait was accepted')
+
+    // finishingGuard blocks any tool attempt during finishing.
+    await expect(host.hooks.get('tool.execute.before')!({ tool: 'research_query', sessionID: 'ses_main', id: 'call-blocked', input: {} }))
+      .rejects.toThrow('no further tool calls are allowed')
+
+    // After execution ends with failure, finishingGuard is cleanly cleared for the next turn.
+    host.turn.end('ses_main', 'failed')
+    await Bun.sleep(100)
+    host.turn.start('ses_main')
+    await Bun.sleep(50)
+    await expect(host.hooks.get('tool.execute.before')!({ tool: 'research_query', sessionID: 'ses_main', id: 'call-ok', input: {} }))
+      .resolves.toBeUndefined()
+  })
+
+  test('PR-2 1.5: consecutive output-limit failures on node_core release slot, wake waiting main, and launch queued X-002', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'hard_12 deadlock fault injection fixture' })
+    host.turn.start('ses_main')
+    await host.call('research_propose', 'ses_main', { question: 'Node 1', why_now: 'w1', plan: 'p1', root_reason: 'r1' })
+    await host.call('research_propose', 'ses_main', { question: 'Node 2', why_now: 'w2', plan: 'p2', root_reason: 'r2' })
+    const t1 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    const t2 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-002' })
+    await until(() => host.created.length === 1, 'X-001 launched while X-002 stays queued')
+    const x1Session = host.created[0]!
+
+    // Put main into pause_reason='wait' waiting on both tasks.
+    await host.call('research_wait', 'ses_main', { task_ids: [t1.task_id, t2.task_id] })
+    host.turn.end('ses_main')
+    await until(async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main enters wait')
+
+    // Inject consecutive execution failures (simulating two output-limit turns) on X-001.
+    host.turn.start(x1Session)
+    host.turn.end(x1Session, 'failed')
+    await until(() => host.said(x1Session).some((m) => m.text.includes('上一轮出错，重试一次')), 'first failure retried')
+    host.turn.start(x1Session)
+    host.turn.end(x1Session, 'failed')
+
+    // Within one cycle: X-001 slot becomes failed, main wakes out of wait, and queued X-002 launches automatically.
+    await until(async () => {
+      const tasks = (await host.page('tasks')).items
+      const first = tasks.find((t: any) => t.task_id === t1.task_id)
+      const second = tasks.find((t: any) => t.task_id === t2.task_id)
+      return first?.state === 'failed' && second?.state === 'running' && host.created.length >= 2
+    }, 'X-001 failed and X-002 running', 6000)
+
+    await until(() => host.said('ses_main').some((m) => m.resume && m.text.includes('等待的节点有了结果')), 'main woken from wait', 4000)
+    expect(host.created.length).toBeGreaterThanOrEqual(2)
+    const tasks = (await host.page('tasks')).items
+    expect(tasks.find((t: any) => t.task_id === t1.task_id)?.state).toBe('failed')
+    expect(tasks.find((t: any) => t.task_id === t2.task_id)?.state).toBe('running')
+  })
+
+  test('PR-2 1.5: fault-paused node closes its live attempt so parent can publish and conclude cleanly', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'conclude after fault-pause fixture' })
+    host.turn.start('ses_main')
+    await host.call('research_propose', 'ses_main', { question: 'Node 1', why_now: 'w1', plan: 'p1', root_reason: 'r1' })
+    const t1 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    await until(() => host.created.length === 1, 'X-001 launched')
+    const x1Session = host.created[0]!
+
+    await host.call('research_wait', 'ses_main', { task_ids: [t1.task_id] })
+    host.turn.end('ses_main')
+    await until(async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main waits')
+
+    // Two consecutive failures settle task + attempt + terminal failed notification atomically.
+    host.turn.start(x1Session)
+    host.turn.end(x1Session, 'failed')
+    await until(() => host.said(x1Session).some((m) => m.text.includes('上一轮出错，重试一次')), 'retry issued')
+    host.turn.start(x1Session)
+    host.turn.end(x1Session, 'failed')
+
+    await until(() => host.said('ses_main').some((m) => m.resume && m.text.includes('等待的节点有了结果')), 'main woken', 5000)
+
+    // Main now publishes a final report and concludes; must NOT be blocked by a lingering child attempt.
+    host.turn.start('ses_main')
+    writeFileSync(join(project, 'answer.md'), '# Final answer\nCompleted after recovering from failed node.\n')
+    const pub = await host.call('research_publish', 'ses_main', {
+      status: 'complete',
+      summary: 'Final deliverable after node failure',
+      items: [{ item_id: 'answer', kind: 'report', source_path: 'answer.md' }],
+    })
+    const concluded = await host.call('research_conclude', 'ses_main', {
+      summary: 'Concluded cleanly after X-001 fault pause',
+      final_ref: `pub/${pub.publication_id}#answer`,
+      outcome: 'partial',
+      gaps: ['X-001 failed on output limit'],
+      review: { status: 'unreviewed', refs: [], limitations: ['No external review'] },
+    })
+    expect(concluded.final_ref).toBe(`pub/${pub.publication_id}#answer`)
+    expect((await host.summary()).run.state).toBe('complete')
+  })
+
+  test('PR-2 1.5: transient settlement storage failure retries and succeeds; persistent failure avoids false wake', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'fault settlement storage resilience' })
+    host.turn.start('ses_main')
+    await host.call('research_propose', 'ses_main', { question: 'Node 1', why_now: 'w1', plan: 'p1', root_reason: 'r1' })
+    await host.call('research_propose', 'ses_main', { question: 'Node 2', why_now: 'w2', plan: 'p2', root_reason: 'r2' })
+    const t1 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    const t2 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-002' })
+    await until(() => host.created.length === 1, 'X-001 launched')
+    const x1 = host.created[0]!
+
+    await host.call('research_wait', 'ses_main', { task_ids: [t1.task_id, t2.task_id] })
+    host.turn.end('ses_main')
+    await until(async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main waits')
+
+    // Case 1: persistent failure on fault_pause settlement keeps X-001 running and NEVER wakes main.
+    const originalReq = StorageClient.prototype.request
+    let failCount = 0
+    StorageClient.prototype.request = function (this: StorageClient, method: string, fields: any, ...rest: any[]) {
+      if (method === 'workflow' && fields?.action === 'task_state' && fields?.fields?.fault_pause === true) {
+        failCount++
+        return Promise.reject(new Error('transient storage outage'))
+      }
+      return (originalReq as any).call(this, method, fields, ...rest)
+    } as typeof originalReq
+    try {
+      host.turn.start(x1)
+      host.turn.end(x1, 'failed')
+      await until(() => host.said(x1).some((m) => m.text.includes('上一轮出错，重试一次')), 'first retry')
+      host.turn.start(x1)
+      host.turn.end(x1, 'failed')
+      await until(() => failCount >= 3, 'all 3 settlement attempts failed', 5000)
+      await Bun.sleep(120)
+      const tasks = (await host.page('tasks')).items
+      expect(tasks.find((t: any) => t.task_id === t1.task_id)?.state).toBe('running')
+      expect((await host.rpc().session({ sessionID: 'ses_main' })).pauseReason).toBe('wait')
+      expect(host.said('ses_main').some((m) => m.resume && m.text.includes('等待的节点有了结果'))).toBe(false)
+    } finally {
+      StorageClient.prototype.request = originalReq
+    }
+  })
+
+  test('PR-2 1.5: single transient storage failure on fault settlement retries idempotently and succeeds', async () => {
+    const host2 = await load({ placement: 'tail' })
+    await host2.command('auto', 'ses_main', { goal: 'transient settlement retry succeeds' })
+    host2.turn.start('ses_main')
+    await host2.call('research_propose', 'ses_main', { question: 'Node A', why_now: 'wa', plan: 'pa', root_reason: 'ra' })
+    await host2.call('research_propose', 'ses_main', { question: 'Node B', why_now: 'wb', plan: 'pb', root_reason: 'rb' })
+    const ta = await host2.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    const tb = await host2.call('research_dispatch', 'ses_main', { node_id: 'X-002' })
+    await until(() => host2.created.length === 1, 'X-001 launched')
+    const xa = host2.created[0]!
+    await host2.call('research_wait', 'ses_main', { task_ids: [ta.task_id, tb.task_id] })
+    host2.turn.end('ses_main')
+    await until(async () => (await host2.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main waits 2')
+
+    const originalReq = StorageClient.prototype.request
+    let transientInjected = 0
+    StorageClient.prototype.request = function (this: StorageClient, method: string, fields: any, ...rest: any[]) {
+      if (method === 'workflow' && fields?.action === 'task_state' && fields?.fields?.fault_pause === true && transientInjected < 1) {
+        transientInjected++
+        return Promise.reject(new Error('one-shot transient sqlite busy'))
+      }
+      return (originalReq as any).call(this, method, fields, ...rest)
+    } as typeof originalReq
+    try {
+      host2.turn.start(xa)
+      host2.turn.end(xa, 'failed')
+      await until(() => host2.said(xa).some((m) => m.text.includes('上一轮出错，重试一次')), 'retry 2')
+      host2.turn.start(xa)
+      host2.turn.end(xa, 'failed')
+      await until(async () => {
+        const rows = (await host2.page('tasks')).items
+        return rows.find((t: any) => t.task_id === ta.task_id)?.state === 'failed'
+          && rows.find((t: any) => t.task_id === tb.task_id)?.state === 'running'
+      }, 'transient retry settles X-001 and launches X-002', 5000)
+      expect(transientInjected).toBe(1)
+    } finally {
+      StorageClient.prototype.request = originalReq
+    }
+  })
+
+  test('PR-2 1.5 negative control: user native_stop on node_core preserves running task and does NOT wake waiting main', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'native stop preservation fixture' })
+    host.turn.start('ses_main')
+    await host.call('research_propose', 'ses_main', { question: 'Node 1', why_now: 'w1', plan: 'p1', root_reason: 'r1' })
+    const t1 = await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    await until(() => host.created.length === 1, 'X-001 launched')
+    const x1Session = host.created[0]!
+
+    await host.call('research_wait', 'ses_main', { task_ids: [t1.task_id] })
+    host.turn.end('ses_main')
+    await until(async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'wait', 'main enters wait')
+
+    host.turn.start(x1Session)
+    host.turn.end(x1Session, 'interrupted')
+    await until(async () => (await host.rpc().session({ sessionID: x1Session })).pauseReason === 'native_stop', 'native_stop recorded')
+    await Bun.sleep(150)
+
+    const tasks = (await host.page('tasks')).items
+    expect(tasks.find((t: any) => t.task_id === t1.task_id)?.state).toBe('running')
+    // P2 #3: Waiting coordinator must NOT be woken as if the task produced a terminal result.
+    expect((await host.rpc().session({ sessionID: 'ses_main' })).pauseReason).toBe('wait')
+    expect(host.said('ses_main').some((m) => m.resume && m.text.includes('等待的节点有了结果'))).toBe(false)
   })
 })
 

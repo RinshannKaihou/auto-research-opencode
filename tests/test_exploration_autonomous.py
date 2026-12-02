@@ -203,11 +203,13 @@ def test_orchestrator_ask_pauses_awaiting_user_and_resumes_cleanly(tmp_path):
     assert manual_ask["state"] == "manual"
     manual_blocks_before = sections(host.call("memory_context", max_chars=12000, profile="opencode-auto"))
     assert "pending_question" not in manual_blocks_before["project"]
+    assert "pending_question" not in manual_blocks_before["project_runtime"]
     host.call("focus", node_id=None, role="planner", mode="manual")
     host.call("note", body="用户指导：p99 latency", kind="correction")
     assert host.call("runtime_resume_awaiting_user") == {"resumed": False, "reason": "not_awaiting_user"}
     manual_blocks_after = sections(host.call("memory_context", max_chars=12000, profile="opencode-auto"))
     assert "pending_question" not in manual_blocks_after["project"]
+    assert "pending_question" not in manual_blocks_after["project_runtime"]
 
     # Start running, then ask during autonomous execution.
     host.call("workflow", action="run", fields={"state": "running"})
@@ -228,10 +230,11 @@ def test_orchestrator_ask_pauses_awaiting_user_and_resumes_cleanly(tmp_path):
     assert status["workflow"]["run"]["state"] == "running"
     assert status["workflow"]["session"]["pause_reason"] == "awaiting_user"
 
-    # Context reflects awaiting_user instructions and pending_question.
+    # Context reflects awaiting_user instructions and pending_question in volatile project_runtime.
     paused_blocks = sections(host.call("memory_context", max_chars=12000, profile="opencode-auto"))
-    assert paused_blocks["project"]["pause_reason"] == "awaiting_user"
-    assert paused_blocks["project"]["pending_question"]["question"].startswith("Should we run")
+    assert paused_blocks["project_runtime"]["pause_reason"] == "awaiting_user"
+    assert paused_blocks["project_runtime"]["pending_question"]["question"].startswith("Should we run")
+    assert "pause_reason" not in paused_blocks["project"]
     assert "waiting for the user's reply" in paused_blocks["role_instructions"]
     assert "resumes automatically" in paused_blocks["control_instructions"]
 
@@ -255,6 +258,7 @@ def test_orchestrator_ask_pauses_awaiting_user_and_resumes_cleanly(tmp_path):
     assert after["workflow"]["session"]["pause_reason"] is None
     resumed_blocks = sections(host.call("memory_context", max_chars=12000, profile="opencode-auto"))
     assert "pending_question" not in resumed_blocks["project"]
+    assert "pending_question" not in resumed_blocks["project_runtime"]
 
 
 def test_auto_mode_resets_per_generation_while_on_mode_persists(tmp_path):

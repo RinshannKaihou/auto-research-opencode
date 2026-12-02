@@ -694,7 +694,7 @@ def render_context(store, db, blocks, node_id, max_chars, *, decision_refs=None,
         raise ValidationError(f'Context budget too small for decision scope; requires at least {len(body())} characters')
     # Role/control and current task outrank degradable exploration samples:
     # fill them first so long route prose can never displace them.
-    for key in ('control_instructions', 'role_instructions', 'attempt', 'task', 'project', 'budget_snapshot'):
+    for key in ('control_instructions', 'role_instructions', 'attempt', 'task', 'project', 'project_runtime', 'budget_snapshot'):
         if block_map.get(key) is not None:
             views[key] = block_map[key]
             if len(body()) > max_chars:
