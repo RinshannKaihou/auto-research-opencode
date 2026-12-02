@@ -33,14 +33,12 @@ function parseTokens(raw: any): TokenCounts | null {
   }
 }
 
-interface DeferredUsage {
+interface UsageWrite {
   session: string
   fields: Record<string, unknown>
   id: string
   aux?: { queueKey: string; requestKey: string }
 }
-
-const MAX_DEFERRED_PER_ROOT = 64
 
 function isRecoveryPending(error: any): boolean {
   return error?.code === 'research_control_recovery_pending'
@@ -52,8 +50,8 @@ export class NativeObservations {
   private inFlightPrimary = new Map<string, number>()
   private pendingAggregate = new Map<string, AggregateSnapshot>()
   private saveQueue = new Map<string, Promise<void>>()
-  private deferred = new Map<string, DeferredUsage[]>()
   private readyRoots = new Set<string>()
+  private readyWaiters = new Map<string, Array<() => void>>()
   constructor(private research: Research, private log: Observations) {}
 
   forget(session: string): void {
@@ -62,45 +60,38 @@ export class NativeObservations {
     this.pendingAggregate.delete(session)
     this.saveQueue.delete(session)
     for (const key of this.auxiliary.keys()) if (key.startsWith(session + ':')) this.auxiliary.delete(key)
-    for (const [root, items] of this.deferred) {
-      const kept = items.filter(item => item.session !== session)
-      if (kept.length) this.deferred.set(root, kept)
-      else this.deferred.delete(root)
-    }
   }
 
   markRootReady(root: string): void {
     this.readyRoots.add(root)
-    const queued = this.deferred.get(root)
-    if (!queued?.length) return
-    this.deferred.delete(root)
-    for (const item of queued) {
-      void this.enqueue(item.session, () => this.persist(root, item, false))
-    }
+    const waiters = this.readyWaiters.get(root)
+    if (!waiters?.length) return
+    this.readyWaiters.delete(root)
+    for (const resolve of waiters) resolve()
   }
 
-  private defer(root: string, item: DeferredUsage): void {
-    if (this.readyRoots.has(root)) {
-      void this.enqueue(item.session, () => this.persist(root, item, false))
-      return
-    }
-    const list = this.deferred.get(root) ?? []
-    if (list.length < MAX_DEFERRED_PER_ROOT) {
-      list.push(item)
-      this.deferred.set(root, list)
-    }
+  private waitRootReady(root: string): Promise<void> {
+    if (this.readyRoots.has(root)) return Promise.resolve()
+    return new Promise<void>(resolve => {
+      const list = this.readyWaiters.get(root) ?? []
+      list.push(resolve)
+      this.readyWaiters.set(root, list)
+    })
   }
 
-  private async persist(root: string, item: DeferredUsage, allowDefer: boolean): Promise<void> {
+  private async persist(root: string, item: UsageWrite, allowRetry: boolean): Promise<void> {
     try {
       const res: any = await this.research.call('runtime_native_event', item.session, { fields: item.fields }, `native:${item.id}`)
       if (item.aux && res?.aggregate_reconcile !== 'zero_delta') {
         this.consumePendingAux(item.aux.queueKey, item.aux.requestKey)
       }
     } catch (error: any) {
-      if (allowDefer && isRecoveryPending(error)) {
-        this.defer(root, item)
-        return
+      if (allowRetry && isRecoveryPending(error)) {
+        // Wait and retry in-place inside this session's serialized saveQueue so a later
+        // completed/aggregate event can never overtake an earlier started event.
+        await this.waitRootReady(root)
+        if (!this.research.rootOf(item.session)) return
+        return this.persist(root, item, false)
       }
       this.log.append(root, {
         phase: 'coverage_gap', source: 'native_usage', session_id: item.session, event_id: item.id,
