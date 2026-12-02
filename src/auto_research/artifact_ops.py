@@ -34,6 +34,8 @@ def _validate_target_path(allowed_root: str | Path, rel_path: str | Path) -> tup
         current = current / part
         if current.is_symlink():
             raise ArtifactError(f"Refusing to traverse symlink directory: {current}")
+        if current.exists() and not current.is_dir():
+            raise ArtifactError(f"Target parent path is not a directory: {current}")
     destination = boundary / relative
     if destination.is_symlink():
         raise ArtifactError(f"Refusing to access symlink target: {destination}")
