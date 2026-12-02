@@ -1754,7 +1754,7 @@ class NativeService:
                     asserted_at=self._asserted_at(store, request, host_id, session_id),
                     display=request.get("display"),
                     draft_id=request.get('draft_id'), report_item_id=request.get('report_item_id'),
-                    is_deliverable=bool(request.get("is_deliverable") or request.get("export_to")),
+                    is_deliverable=bool(request.get("is_deliverable")),
                     export_to=request.get("export_to"),
                     export_root=publish_cwd,
                 )

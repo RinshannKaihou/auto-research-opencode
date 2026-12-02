@@ -31,6 +31,15 @@ describe("Stage 2 PR-2.3 delegate unification & host export_to", () => {
     expect(rendered).toContain("交付物：")
     expect(rendered).toContain("完成标准：")
     expect(rendered).toContain("回报要求：")
+
+    // Shorthand S-<hex>#report alias gets research_read_input hint matching backend spec/ canonicalization
+    const aliasText = taskText({
+      label: "followup",
+      question: "Read prior specialist",
+      context_mode: "research",
+      inputs: ["S-a1b2c3d4e5f67890abcd#report"],
+    })
+    expect(aliasText).toContain("input-1（S-a1b2c3d4e5f67890abcd#report，用 research_read_input 按编号分段读取）")
   })
 
   test("hides duplicate research_delegate_batch from node_core schema and exposes export_to on publish/conclude", () => {
