@@ -259,9 +259,7 @@ class ConclusionStore:
         result = self._mutate('project.conclude', payload, request_id, work)
         if pending_export:
             from . import artifact_ops
-            with self._read() as db:
-                exported = artifact_ops.export_frozen_file(
-                    db, self.root, self.root, pending_export['ref'], pending_export['target'], overwrite=True
-                )
-            result = {**result, 'exported': exported}
+            result = artifact_ops.run_post_commit_export(
+                self, request_id, self.root, pending_export['ref'], pending_export['target'], result
+            )
         return result
