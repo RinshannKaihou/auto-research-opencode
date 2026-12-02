@@ -200,25 +200,10 @@ export const TOOLS: ToolDefinition[] = [
       report_item_id: { type: 'string', description: 'The item_id of the final report when draft_id is supplied.' },
       display: {
         type: "object",
-        properties: {
-          title: { type: "string", required: true, description: "Short plain-text title, at most 80 characters." },
-          overview: { type: "string", required: true, description: "Brief plain-text summary, at most 400 characters." },
-          sections: {
-            type: "array",
-            description: "At most 4 groups; separate results, hypotheses and limitations as appropriate.",
-            items: {
-              type: "object",
-              properties: {
-                heading: { type: "string", required: true, description: "At most 80 characters." },
-                items: { type: "array", required: true, description: "1–4 plain-text points, each at most 240 characters.", items: { type: "string" } },
-              },
-            },
-          },
-          primary_item_id: {
-            type: "string",
-            description: "Optional item_id of a file report in this publication; never an inferred prose path.",
-          },
-        },
+        additionalProperties: true,
+        properties: {},
+        description:
+          "Optional presentation card ({title <=80 chars, overview <=400 chars, sections: [{heading, items}], primary_item_id}). Malformed fields are normalized without blocking publication.",
       },
       gaps: { type: "array", items: { type: "string" } },
       items: {

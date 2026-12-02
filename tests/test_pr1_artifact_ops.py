@@ -147,3 +147,143 @@ def test_artifact_ops_security_boundaries(tmp_path):
             artifact_ops.export_frozen_file(db, root, root, ref, ".research/pwn.md", overwrite=True)
         with pytest.raises(ArtifactError):
             artifact_ops.export_frozen_file(db, root, root, ref, "escape_link.txt", overwrite=True)
+
+
+def test_export_handles_short_writes_pre_replace_verify_and_atomic_no_overwrite(tmp_path, monkeypatch):
+    import errno
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from auto_research.native_store import NativeStore
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    service = NativeService(tmp_path / "registry.sqlite3")
+    _call(service, "ses_main", "open", "open-sw", root=str(root), cwd=str(root), goal="Short write & race")
+    _call(service, "ses_main", "focus", "focus-sw", node_id=None, role="planner", mode="manual")
+
+    payload = b"Proof body with exact 62 bytes of verified mathematical text!\n"
+    assert len(payload) == 62
+    (root / "proof.md").write_bytes(payload)
+    pub = _call(
+        service,
+        "ses_main",
+        "publish",
+        "pub-sw",
+        status="complete",
+        summary="62-byte proof",
+        gaps=[],
+        items=[{"item_id": "proof", "kind": "report", "source_path": "proof.md"}],
+    )
+    ref = f"pub/{pub['publication_id']}#proof"
+    store = NativeStore(root)
+
+    # 1. Legal short writes (4 bytes per os.write call) must still write all 62 bytes cleanly.
+    real_write = os.write
+    short_calls = 0
+
+    def short_write(fd, buf):
+        nonlocal short_calls
+        short_calls += 1
+        return real_write(fd, bytes(buf)[:4])
+
+    monkeypatch.setattr(os, "write", short_write)
+    with store._read() as db:
+        exported = artifact_ops.export_frozen_file(db, root, root, ref, "answer.md", overwrite=True)
+    monkeypatch.setattr(os, "write", real_write)
+    assert short_calls >= 16
+    assert exported["exact_match"] is True
+    assert (root / "answer.md").read_bytes() == payload
+
+    # 2. Failed write / zero-byte write must raise BEFORE replacing existing intact target.
+    existing = b"Existing intact answer that must not be clobbered.\n"
+    (root / "intact.md").write_bytes(existing)
+    monkeypatch.setattr(os, "write", lambda fd, buf: 0)
+    with store._read() as db:
+        with pytest.raises(ArtifactError, match="zero bytes"):
+            artifact_ops.export_frozen_file(db, root, root, ref, "intact.md", overwrite=True)
+    monkeypatch.setattr(os, "write", real_write)
+    assert (root / "intact.md").read_bytes() == existing
+
+    # 3. Concurrent overwrite=False exports: exactly ONE succeeds, all others fail with ValidationError.
+    (root / "alt.md").write_bytes(b"Alternate competing deliverable content!\n")
+    pub2 = _call(
+        service,
+        "ses_main",
+        "publish",
+        "pub-sw-2",
+        status="complete",
+        summary="Competing proof",
+        gaps=[],
+        items=[{"item_id": "alt", "kind": "report", "source_path": "alt.md"}],
+    )
+    ref2 = f"pub/{pub2['publication_id']}#alt"
+
+    barrier = threading.Barrier(2)
+
+    def racer(target_ref: str):
+        barrier.wait()
+        with store._read() as db:
+            return artifact_ops.export_frozen_file(db, root, root, target_ref, "race_target.md", overwrite=False)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(racer, ref), pool.submit(racer, ref2)]
+        successes = []
+        errors = []
+        for fut in futs:
+            try:
+                successes.append(fut.result())
+            except ValidationError as exc:
+                errors.append(exc)
+    assert len(successes) == 1
+    assert len(errors) == 1
+    winner_bytes = payload if successes[0]["ref"] == ref else b"Alternate competing deliverable content!\n"
+    assert (root / "race_target.md").read_bytes() == winner_bytes
+
+    # 4. Fallback O_CREAT|O_EXCL path when os.link is unsupported (e.g. exFAT) still refuses clobber.
+    def no_hardlink(src, dst):
+        raise OSError(errno.EOPNOTSUPP, "hardlinks not supported")
+
+    monkeypatch.setattr(os, "link", no_hardlink)
+    with store._read() as db:
+        ok_fallback = artifact_ops.export_frozen_file(db, root, root, ref, "exfat_target.md", overwrite=False)
+        assert ok_fallback["exact_match"] is True
+        assert (root / "exfat_target.md").read_bytes() == payload
+        with pytest.raises(ValidationError, match="already exists"):
+            artifact_ops.export_frozen_file(db, root, root, ref2, "exfat_target.md", overwrite=False)
+
+
+def test_diff_reports_trailing_newline_and_line_ending_differences(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    service = NativeService(tmp_path / "registry.sqlite3")
+    _call(service, "ses_main", "open", "open-nl", root=str(root), cwd=str(root), goal="EOF newline diff")
+    _call(service, "ses_main", "focus", "focus-nl", node_id=None, role="planner", mode="manual")
+
+    (root / "with_nl.md").write_bytes(b"line1\nline2\n")
+    (root / "no_nl.md").write_bytes(b"line1\nline2")
+    (root / "crlf.md").write_bytes(b"line1\r\nline2\r\n")
+    pub = _call(
+        service,
+        "ses_main",
+        "publish",
+        "pub-nl",
+        status="complete",
+        summary="With trailing newline",
+        gaps=[],
+        items=[{"item_id": "doc", "kind": "report", "source_path": "with_nl.md"}],
+    )
+    ref = f"pub/{pub['publication_id']}#doc"
+
+    eof_diff = _call(service, "ses_main", "artifact_diff", "diff-eof", left_ref=ref, right="no_nl.md")
+    assert eof_diff["exact_match"] is False
+    assert eof_diff["first_diff_line"] == 2
+    assert eof_diff["first_diff_byte"] == 11
+    assert eof_diff["hunks_total"] == 1
+    assert "trailing newline" in eof_diff["diff_summary"]
+
+    crlf_diff = _call(service, "ses_main", "artifact_diff", "diff-crlf", left_ref=ref, right="crlf.md")
+    assert crlf_diff["exact_match"] is False
+    assert crlf_diff["first_diff_line"] == 1
+    assert crlf_diff["first_diff_byte"] == 5
+    assert crlf_diff["hunks_total"] == 1
+    assert crlf_diff["diff_summary"]
