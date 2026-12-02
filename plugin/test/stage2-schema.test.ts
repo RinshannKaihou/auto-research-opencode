@@ -63,4 +63,30 @@ describe("Stage 2 PR-2.1 mode-scoped schema narrowing", () => {
     expect(mainDefault.research_relate.input.required).not.toContain("label")
     expect(toolBytes("research_revise", mainDefault.research_revise)).toBeLessThan(1100)
   })
+
+  test("Stage 2 exit gate: per-role default exposed schemas meet byte caps", () => {
+    const buildExposed = (role: "main" | "node_core" | "specialist") => {
+      const active = buildRoleMap(role, { explorationActive: false, evidenceContract: false })
+      if (role === "main") {
+        delete active.research_scope
+        delete active.research_route
+        delete active.research_decide
+        delete active.research_prepare_conclusion
+        const spec = TOOLS.find((t) => t.name === "research_conclude")!.parameters
+        active.research_conclude.input = parameters({
+          summary: spec.summary,
+          final_ref: spec.final_ref,
+          outcome: { ...spec.outcome, required: true },
+          gaps: { ...spec.gaps, required: true },
+          review: { ...spec.review, required: true },
+          export_to: spec.export_to,
+        })
+      }
+      return Object.entries(active).reduce((sum, [n, d]) => sum + toolBytes(n, d), 0)
+    }
+
+    expect(buildExposed("main")).toBeLessThanOrEqual(10500)
+    expect(buildExposed("node_core")).toBeLessThanOrEqual(10500)
+    expect(buildExposed("specialist")).toBeLessThanOrEqual(1400)
+  })
 })
