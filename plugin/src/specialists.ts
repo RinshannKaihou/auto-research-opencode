@@ -95,6 +95,14 @@ function message(error: unknown): string {
 
 function withoutPrompt(task: any): any {
   const { prompt: _prompt, ...rest } = task ?? {}
+  if (rest.result && typeof rest.result === "object") {
+    const { report_path: _reportPath, ...cleanResult } = rest.result
+    if (cleanResult.artifact?.version && rest.task_id && !cleanResult.report_ref) {
+      cleanResult.report_ref = `spec/${rest.task_id}`
+      cleanResult.read_hint = `Archived full report: call research_query(ref='${cleanResult.report_ref}', offset=0, limit=8192); do not read .research/ directly.`
+    }
+    rest.result = cleanResult
+  }
   return rest
 }
 

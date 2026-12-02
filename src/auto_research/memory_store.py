@@ -2301,10 +2301,27 @@ class MemoryStore:
         return self._mutate("specialist.create", payload, request_id, work)
 
     @staticmethod
+    def _decorate_specialist_result(task_id: str | None, result: Any) -> Any:
+        if not isinstance(result, dict):
+            return result
+        decorated = dict(result)
+        decorated.pop("report_path", None)
+        artifact = decorated.get("artifact")
+        if task_id and isinstance(artifact, dict) and artifact.get("version"):
+            report_ref = f"spec/{task_id}"
+            decorated["report_ref"] = report_ref
+            decorated.setdefault(
+                "read_hint",
+                f"Archived full report: call research_query(ref='{report_ref}', offset=0, limit=8192); do not read .research/ directly.",
+            )
+        return decorated
+
+    @staticmethod
     def _decode_specialist(row: sqlite3.Row) -> dict:
         value = dict(row)
         value["inputs"] = json.loads(value["inputs"])
-        value["result"] = json.loads(value["result"]) if value["result"] else None
+        raw_result = json.loads(value["result"]) if value["result"] else None
+        value["result"] = MemoryStore._decorate_specialist_result(value.get("task_id"), raw_result)
         value["exit_verified"] = bool(value["exit_verified"])
         return value
 

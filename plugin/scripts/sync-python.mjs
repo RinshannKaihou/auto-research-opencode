@@ -9,6 +9,7 @@ rmSync(destination, { recursive: true, force: true });
 mkdirSync(destination, { recursive: true });
 for (const file of [
   '__init__.py',
+  'artifact_ops.py',
   'artifacts.py',
   'conclusion_store.py',
   'conclusion_policy.py',
