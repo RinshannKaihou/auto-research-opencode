@@ -107,11 +107,12 @@ export function fairTaskOrder(tasks: any[], afterScope?: string): any[] {
 }
 
 export function formatWindDownNote(state: any, role: string | undefined): string {
-  const rb = state?.runtime_budget
+  const hasSessionBudget = role === "node_core" && Boolean(state?.session_runtime_budget?.available)
+  const rb = hasSessionBudget ? state.session_runtime_budget : state?.runtime_budget
   if (rb?.phase !== "wind_down") return ""
   const reasons: string[] = Array.isArray(rb.wind_down_reasons) ? rb.wind_down_reasons : []
-  // state.runtime_budget reflects main's session_turns (scope_owner='project'), not node_core's own turns.
-  if (role === "node_core" && reasons.length > 0 && reasons.every((item) => item === "session_turns")) {
+  // When only main's project-level runtime_budget was supplied, ignore main-only session_turns for node_core.
+  if (role === "node_core" && !hasSessionBudget && reasons.length > 0 && reasons.every((item) => item === "session_turns")) {
     return ""
   }
   const pct = typeof rb.remaining_pct === "number" ? `（剩余约 ${Math.round(rb.remaining_pct)}%）` : ""
@@ -649,7 +650,17 @@ export class Engine {
 
   private async continueSession(sessionID: string, state: any, reason = ""): Promise<void> {
     const row = state.workflow?.session
-    const windDown = formatWindDownNote(state, row?.role)
+    let budgetState = state
+    if (
+      row?.role === "node_core"
+      && !state?.session_runtime_budget?.available
+      && typeof this.call === "function"
+      && Object.values(state?.runtime_budget?.limits ?? {}).some(Boolean)
+    ) {
+      const nodeBudget = await this.call<any>("runtime_budget_status", sessionID).catch(() => null)
+      if (nodeBudget) budgetState = { ...state, session_runtime_budget: { available: true, ...nodeBudget } }
+    }
+    const windDown = formatWindDownNote(budgetState, row?.role)
     const text =
       row?.role === "node_core"
         ? `${reason}继续完成节点 ${row.node_id}。完成或受阻时调用 research_finish。${windDown}`

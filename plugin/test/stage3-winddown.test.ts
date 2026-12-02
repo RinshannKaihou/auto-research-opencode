@@ -43,6 +43,42 @@ describe("Stage 3 PR-3.1 wind-down advisory messaging and volatile tail placemen
     expect(formatWindDownNote(sharedPlusTurns, "node_core")).toContain("收尾保留区")
   })
 
+  test("node_core prefers session_runtime_budget over main's runtime_budget across mixed and main-exhausted states", () => {
+    const mixed = {
+      runtime_budget: { phase: "wind_down", remaining_pct: 5, wind_down_reasons: ["session_turns", "tokens_observed"] },
+      session_runtime_budget: {
+        available: true,
+        phase: "wind_down",
+        remaining_pct: 19,
+        wind_down_reasons: ["tokens_observed", "session_turns"],
+      },
+    }
+    expect(formatWindDownNote(mixed, "node_core")).toContain("剩余约 19%")
+    expect(formatWindDownNote(mixed, "node_core")).not.toContain("5%")
+
+    const mainExhausted = {
+      runtime_budget: { phase: "exhausted", remaining_pct: 0, wind_down_reasons: ["session_turns"] },
+      session_runtime_budget: {
+        available: true,
+        phase: "wind_down",
+        remaining_pct: 19,
+        wind_down_reasons: ["tokens_observed", "session_turns"],
+      },
+    }
+    expect(formatWindDownNote(mainExhausted, "node_core")).toContain("剩余约 19%")
+
+    const nodeOnlyTurns = {
+      runtime_budget: { phase: "normal", remaining_pct: 100, wind_down_reasons: [] },
+      session_runtime_budget: {
+        available: true,
+        phase: "wind_down",
+        remaining_pct: 20,
+        wind_down_reasons: ["session_turns"],
+      },
+    }
+    expect(formatWindDownNote(nodeOnlyTurns, "node_core")).toContain("剩余约 20%")
+  })
+
   test("budget_snapshot and node_specialists remain in volatile tail so static prefixes never invalidate", () => {
     const rendered = [
       "Research context:",

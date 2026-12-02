@@ -2133,7 +2133,7 @@ class MemoryStore:
         if is_node_core and node_id and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
             spec_rows = list(
                 db.execute(
-                    "SELECT task_id, label, context_mode, state, inputs FROM specialist_tasks "
+                    "SELECT task_id, label, context_mode, state, inputs, parent_session_id, result FROM specialist_tasks "
                     "WHERE node_id=? AND state IN ('completed','incomplete','failed','cancelled') "
                     "ORDER BY updated_at DESC, rowid DESC LIMIT 6",
                     (node_id,),
@@ -2146,15 +2146,42 @@ class MemoryStore:
                         raw_inputs = json.loads(srow["inputs"] or "[]")
                     except ValueError:
                         raw_inputs = []
-                    entry = {
-                        "ref": f"spec/{srow['task_id']}",
-                        "label": (srow["label"] or "")[:64],
-                        "mode": srow["context_mode"] or "research",
-                        "state": srow["state"],
-                        "inputs": [str(item)[:64] for item in raw_inputs[:3]],
-                    }
-                    if len(raw_inputs) > 3:
-                        entry["inputs_omitted"] = len(raw_inputs) - 3
+                    try:
+                        result_obj = json.loads(srow["result"] or "{}")
+                    except ValueError:
+                        result_obj = {}
+                    has_artifact = bool(isinstance(result_obj, dict) and result_obj.get("artifact"))
+                    can_read = has_artifact and srow["parent_session_id"] == session_id
+                    cleaned_inputs = [str(item).strip() for item in raw_inputs if str(item).strip()]
+                    kept_inputs: list[str] = []
+                    inputs_used = 0
+                    for item_str in cleaned_inputs:
+                        if len(kept_inputs) >= 3:
+                            break
+                        if kept_inputs and inputs_used + len(item_str) > 240:
+                            break
+                        if not kept_inputs and len(item_str) > 320:
+                            break
+                        kept_inputs.append(item_str)
+                        inputs_used += len(item_str)
+                    entry = (
+                        {"ref": f"spec/{srow['task_id']}"}
+                        if can_read
+                        else {
+                            "task_id": srow["task_id"],
+                            "report": "parent_only" if has_artifact else "none",
+                        }
+                    )
+                    entry.update(
+                        {
+                            "label": (srow["label"] or "")[:64],
+                            "mode": srow["context_mode"] or "research",
+                            "state": srow["state"],
+                            "inputs": kept_inputs,
+                        }
+                    )
+                    if len(cleaned_inputs) > len(kept_inputs):
+                        entry["inputs_omitted"] = len(cleaned_inputs) - len(kept_inputs)
                     if entries and len(_encoded(entries + [entry])) > 800:
                         break
                     entries.append(entry)
@@ -2230,7 +2257,13 @@ class MemoryStore:
             challenge_reserve = min(challenge_reserve, max(0, max_chars - 240))
         reserve_active = challenge_reserve > 0
         checkpoint_blocks=[(name,value) for name,value in blocks if name in {'checkpoint_recovery','checkpoint'}]
-        blocks=[(name,value) for name,value in blocks if name not in {'checkpoint_recovery','checkpoint'}]
+        priority_volatile=[(name,value) for name,value in blocks if name in {'budget_snapshot','node_specialists'}]
+        blocks=[(name,value) for name,value in blocks if name not in {'checkpoint_recovery','checkpoint','budget_snapshot','node_specialists'}]
+        # Keep budget_snapshot and node_specialists right after project_runtime (still volatile tail,
+        # zero cache-prefix mutation) so long nodes at the 12k char cap never silently drop wind_down
+        # signals or ended-specialist history behind knowledge/checkpoint/notes prose.
+        runtime_pos=next((i + 1 for i,(name,_) in enumerate(blocks) if name=='project_runtime'), len(blocks))
+        blocks[runtime_pos:runtime_pos]=priority_volatile
         position=next(i for i,(name,_) in enumerate(blocks) if name=='knowledge')
         blocks[position:position]=checkpoint_blocks
         for name, value in blocks:
@@ -2269,12 +2302,25 @@ class MemoryStore:
                     "frozen_context": 1600,
                     "checkpoint": CHECKPOINT_CONTEXT_CHARS,
                     "review_challenges": 1600,
-                    "node_specialists": 850,
+                    "budget_snapshot": 400,
+                    "node_specialists": 850 if max_chars >= 6000 else min(850, max(320, max_chars // 10)),
                 }.get(name, 1000),
             )
             if allowance < 100:
                 omitted.append(name)
                 continue
+            if name == "node_specialists" and isinstance(value, list) and len(_encoded(value)) > allowance:
+                shrunk = []
+                for entry in value:
+                    if shrunk and len(_encoded(shrunk + [entry])) > allowance:
+                        break
+                    if not shrunk and len(_encoded([entry])) > allowance:
+                        break
+                    shrunk.append(entry)
+                if not shrunk:
+                    omitted.append(name)
+                    continue
+                value = shrunk
             if name == "knowledge" and coordinator:
                 groups = {}
                 for label, share in (

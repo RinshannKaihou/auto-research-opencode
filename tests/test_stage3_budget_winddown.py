@@ -496,6 +496,18 @@ def test_node_core_sees_its_own_session_turns_wind_down_independently_of_main(tm
     assert node_snap["wind_down_reasons"] == ["session_turns"]
     assert node_snap["remaining_pct"] == 20.0
 
+    # status RPC exposes session_runtime_budget for node_core (consistent with budget_snapshot)
+    # without altering main's runtime_budget contract.
+    main_ctrl = _call(service, "ses_main", "status", "ctrl-m")
+    assert "session_runtime_budget" not in main_ctrl
+    assert main_ctrl["runtime_budget"]["phase"] == "normal"
+
+    node_ctrl = _call(service, "ses_n1", "status", "ctrl-n1")
+    assert node_ctrl["runtime_budget"]["phase"] == "normal"
+    assert node_ctrl["session_runtime_budget"]["phase"] == "wind_down"
+    assert node_ctrl["session_runtime_budget"]["remaining_pct"] == 20.0
+    assert node_ctrl["session_runtime_budget"]["wind_down_reasons"] == ["session_turns"]
+
 
 def test_role_instructions_aligned_with_stage2_and_preserve_existing_contracts():
     node_text = OPENCODE_AUTO_ROLES["node_core"]

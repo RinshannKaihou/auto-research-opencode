@@ -559,6 +559,12 @@ class QueryStore:
                     "ORDER BY created_at LIMIT 100"
                 )
             ]
+            session_runtime_budget = None
+            if host_id and session_id and db.execute("PRAGMA user_version").fetchone()[0] >= 11:
+                ws = workflow.get("session") if isinstance(workflow, dict) else None
+                if ws and ws.get("role") == "node_core" and not ws.get("detached"):
+                    from .runtime_budget import view as budget_view
+                    session_runtime_budget = {"available": True, **budget_view(self, db, host_id, session_id)}
             return {
                 "schema_version": db.execute("PRAGMA user_version").fetchone()[0],
                 'exploration_closing_allowed': bool(db.execute('SELECT 1 FROM exploration_scopes s '
@@ -573,6 +579,7 @@ class QueryStore:
                 "workflow": workflow,
                 "usage": usage_value,
                 'runtime_budget': self.runtime_budget_summary(db),
+                **({'session_runtime_budget': session_runtime_budget} if session_runtime_budget is not None else {}),
                 "specialists": specialists,
                 "review_queue": review_summary(db,
                     attempt['node_id'] if attempt else (workflow.get('session') or {}).get('node_id'))

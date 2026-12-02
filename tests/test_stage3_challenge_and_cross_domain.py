@@ -846,3 +846,155 @@ def test_cross_domain_independent_reimplementation_preserves_conflicting_reviews
     assert len(concluded["unresolved_challenges"]) == 1
     assert concluded["unresolved_challenges"][0]["specialist_task_id"] == sp_blind["task_id"]
     assert (root / "validated_analysis.md").read_text(encoding="utf-8") == (root / "analysis.md").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Suite 6: PR #49 review regressions (republish identity, sibling isolation,
+#          direct-first cap, unreadable/long specialist refs, 12k visibility)
+# ---------------------------------------------------------------------------
+
+
+def test_pr49_republished_identical_bytes_blocked_sibling_appendix_allowed_and_direct_prioritized(tmp_path: Path):
+    # 1) Republishing identical file bytes under a new publication ID must NOT bypass an unresolved challenge.
+    root_r, svc_r = _setup_project(tmp_path / "repub", "Block identical-bytes republish bypass")
+    (root_r / "v1.md").write_text("Claim A holds for all positive n.\n", encoding="utf-8")
+    (root_r / "v2.md").write_text("Claim A holds for all positive n.\n", encoding="utf-8")
+    (root_r / "aud.md").write_text("Counterexample at n=1.\n", encoding="utf-8")
+    (root_r / "ok.md").write_text("Formatting looks tidy.\n", encoding="utf-8")
+    p1 = _call(svc_r, "ses_main", "publish", "p1", status="complete", summary="v1", gaps=[], items=[{"item_id": "report", "kind": "report", "source_path": "v1.md"}])
+    p_aud = _call(svc_r, "ses_main", "publish", "pa", status="complete", summary="aud", gaps=[], items=[{"item_id": "report", "kind": "report", "source_path": "aud.md"}])
+    p_ok = _call(svc_r, "ses_main", "publish", "po", status="complete", summary="ok", gaps=[], items=[{"item_id": "report", "kind": "report", "source_path": "ok.md"}])
+    r1 = f"pub/{p1['publication_id']}#report"
+    ra = f"pub/{p_aud['publication_id']}#report"
+    ro = f"pub/{p_ok['publication_id']}#report"
+    _call(svc_r, "ses_main", "review_scope_set", "sc1", refs=[r1], reason="Audit v1")
+    ob1 = next(o for o in _call(svc_r, "ses_main", "query", "q1", collection="review_obligations")["items"] if o["target_ref"] == r1)
+    _call(svc_r, "ses_main", "relate", "rel1", contract_version="r2-v2", source_ref=ra, target_ref=r1, label="reviews", note="Counterexample at n=1", obligation_id=ob1["obligation_id"], result="challenges", complete=True)
+    p2 = _call(svc_r, "ses_main", "publish", "p2", status="complete", summary="republished identical bytes", gaps=[], items=[{"item_id": "report", "kind": "report", "source_path": "v2.md"}])
+    r2 = f"pub/{p2['publication_id']}#report"
+    err = _call_error(
+        svc_r, "ses_main", "conclude", "conc-repub",
+        fields={"final_ref": r2, "summary": "Republished result", "outcome": "answered", "gaps": [], "review": {"status": "reviewed", "refs": [ro], "limitations": []}},
+    )
+    assert "unresolved review challenges" in err["message"].lower()
+
+    # 2) Sibling item (appendix) challenge + appendix-only claim challenge must NOT falsely block main item.
+    root_s, svc_s = _setup_project(tmp_path / "sibling", "Distinguish main report from independent appendix")
+    (root_s / "main.md").write_text("Main estimate = 0.42.\n", encoding="utf-8")
+    (root_s / "app.md").write_text("Unrelated exploratory appendix.\n", encoding="utf-8")
+    (root_s / "pass.md").write_text("Main verified.\n", encoding="utf-8")
+    (root_s / "fail.md").write_text("Appendix flaw.\n", encoding="utf-8")
+    p_base = _call(svc_s, "ses_main", "publish", "p-base", status="complete", summary="Base", gaps=[], items=[{"item_id": "app", "kind": "report", "source_path": "app.md"}])
+    k_app = _call(svc_s, "ses_main", "memory_write", "k-app", action="record", fields={"kind": "claim", "statement": "Appendix-only side note", "evidence_refs": [f"pub/{p_base['publication_id']}#app"], "visibility": "project"})
+    p_bundle = _call(
+        svc_s, "ses_main", "publish", "p-bundle", status="complete", summary="Bundle", gaps=[],
+        items=[
+            {"item_id": "main", "kind": "report", "source_path": "main.md", "knowledge_refs": []},
+            {"item_id": "appendix", "kind": "report", "source_path": "app.md", "knowledge_refs": [k_app["ref"]]},
+        ],
+    )
+    p_rev = _call(
+        svc_s, "ses_main", "publish", "p-rev", status="complete", summary="Reviews", gaps=[],
+        items=[{"item_id": "pass", "kind": "report", "source_path": "pass.md"}, {"item_id": "fail", "kind": "report", "source_path": "fail.md"}],
+    )
+    main_ref = f"pub/{p_bundle['publication_id']}#main"
+    app_ref = f"pub/{p_bundle['publication_id']}#appendix"
+    pass_ref = f"pub/{p_rev['publication_id']}#pass"
+    fail_ref = f"pub/{p_rev['publication_id']}#fail"
+    _call(svc_s, "ses_main", "review_scope_set", "sc-s", refs=[app_ref, k_app["ref"]], reason="Audit appendix")
+    obs_s = {o["target_ref"]: o["obligation_id"] for o in _call(svc_s, "ses_main", "query", "qs", collection="review_obligations")["items"]}
+    _call(svc_s, "ses_main", "relate", "rel-app", contract_version="r2-v1", source_ref=fail_ref, target_ref=app_ref, label="reviews", note="Appendix flaw", obligation_id=obs_s[app_ref], result="challenges", complete=True)
+    _call(svc_s, "ses_main", "relate", "rel-kapp", contract_version="r2-v1", source_ref=fail_ref, target_ref=k_app["ref"], label="reviews", note="Appendix claim flaw", obligation_id=obs_s[k_app["ref"]], result="challenges", complete=True)
+    ok_s = _call(
+        svc_s, "ses_main", "conclude", "conc-s",
+        fields={"final_ref": main_ref, "summary": "Main verified", "outcome": "answered", "gaps": [], "review": {"status": "reviewed", "refs": [pass_ref], "limitations": []}},
+    )
+    assert ok_s["outcome"] == "answered"
+    assert len(ok_s["unresolved_challenges"]) == 2
+
+    # 3) >16 unresolved challenges: earliest direct challenge MUST be retained first and total reported.
+    root_c, svc_c = _setup_project(tmp_path / "capped", "Prioritize direct challenge when >16 unresolved")
+    (root_c / "target.md").write_text("Primary final estimate.\n", encoding="utf-8")
+    (root_c / "aud.md").write_text("Challenge report.\n", encoding="utf-8")
+    pt = _call(svc_c, "ses_main", "publish", "pt", status="complete", summary="Final", gaps=[], items=[{"item_id": "main", "kind": "report", "source_path": "target.md"}])
+    pa = _call(svc_c, "ses_main", "publish", "pa", status="complete", summary="Aud", gaps=[], items=[{"item_id": "aud", "kind": "report", "source_path": "aud.md"}])
+    tref = f"pub/{pt['publication_id']}#main"
+    aref = f"pub/{pa['publication_id']}#aud"
+    _call(svc_c, "ses_main", "review_scope_set", "sc0", refs=[tref], reason="Audit final")
+    ob0 = next(o for o in _call(svc_c, "ses_main", "query", "q0", collection="review_obligations")["items"] if o["target_ref"] == tref)
+    _call(svc_c, "ses_main", "relate", "r0", contract_version="r2-v1", source_ref=aref, target_ref=tref, label="reviews", note="DIRECT objection", obligation_id=ob0["obligation_id"], result="challenges", complete=True)
+    for k in range(16):
+        (root_c / f"n{k}.md").write_text(f"Side note {k}\n", encoding="utf-8")
+        pk = _call(svc_c, "ses_main", "publish", f"pk{k}", status="complete", summary=f"Side {k}", gaps=[], items=[{"item_id": "n", "kind": "report", "source_path": f"n{k}.md"}])
+        nk = f"pub/{pk['publication_id']}#n"
+        _call(svc_c, "ses_main", "review_scope_set", f"sck{k}", refs=[nk], reason=f"Side {k}")
+        obk = next(o for o in _call(svc_c, "ses_main", "query", f"qk{k}", collection="review_obligations")["items"] if o["target_ref"] == nk)
+        _call(svc_c, "ses_main", "relate", f"rk{k}", contract_version="r2-v1", source_ref=aref, target_ref=nk, label="reviews", note=f"Side {k}", obligation_id=obk["obligation_id"], result="challenges", complete=True)
+    res_c = _call(
+        svc_c, "ses_main", "conclude", "conc-cap",
+        fields={"final_ref": tref, "summary": "Partial", "outcome": "partial", "gaps": ["Open direct issue"], "review": {"status": "partial", "refs": [aref], "limitations": ["Open direct issue"]}},
+    )
+    assert len(res_c["unresolved_challenges"]) == 16
+    assert res_c["unresolved_challenges_total"] == 17
+    assert res_c["unresolved_challenges"][0]["target_ref"] == tref
+
+
+def test_pr49_node_specialists_readability_intact_long_refs_and_12k_visibility(tmp_path: Path):
+    root, svc = _setup_project(tmp_path, "Specialist handoff readability and 12k visibility", limits={"max_tokens": 1000})
+    node, task = _spawn_node(svc, root, "n1", "ses_first", question="Analyze large experimental table", plan="Run analysis")
+    long_item = "model_comparison_" + ("very_long_experiment_subgroup_name_" * 2) + "new_results"
+    (root / "res.md").write_text("Result body\n", encoding="utf-8")
+    pub = _call(svc, "ses_first", "publish", "pub-long", status="complete", summary="Long ref pub", gaps=[], items=[{"item_id": long_item, "kind": "report", "source_path": "res.md"}])
+    long_ref = f"pub/{pub['publication_id']}#{long_item}"
+    assert len(long_ref) > 100
+
+    # 1) Completed specialist with long frozen input ref + cancelled specialist with NO artifact.
+    sp_ok, _ = _complete_specialist(svc, root, "ses_first", "ses_sp1", "sp1", label="Independent check", context_mode="research", inputs=[long_ref], report_text="Verified.")
+    sp_cancel = _call(svc, "ses_first", "specialist_create", "sp-can-c", fields={"purpose": "review", "label": "Cancelled early", "prompt": "Check", "context_mode": "research", "inputs": [long_ref]})
+    _call(svc, "ses_first", "specialist_finish", "sp-can-f", fields={"task_id": sp_cancel["task_id"], "state": "cancelled", "exit_verified": True})
+
+    # 2) Fill node with bulky knowledge + checkpoint + notes so total context pushes right up to the 12,000 char cap,
+    #    and push token usage to 90% (wind_down).
+    _call(svc, "ses_main", "runtime_native_event", "u-s", fields={"phase": "started", "source_key": "step:ses_main:m1", "model": {"id": "m", "providerID": "p"}})
+    _call(svc, "ses_main", "runtime_native_event", "u-e", fields={"phase": "completed", "source_key": "step:ses_main:m1", "tokens": {"input": 900, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0.1})
+    for idx in range(12):
+        _call(
+            svc, "ses_first", "memory_write", f"k-{idx}", action="record",
+            fields={"kind": "observation", "statement": f"Detailed experimental observation {idx}: " + ("x" * 350), "evidence_refs": [long_ref], "node_id": node["node_id"]},
+        )
+    _call(
+        svc, "ses_first", "memory_write", "cp-big", action="checkpoint",
+        fields={"node_id": node["node_id"], "expected_revision": 0, "state": {"summary": "Long node state " + ("y" * 2000), "next_steps": ["finish"]}},
+    )
+
+    store = NativeStore(root)
+    shadow = store.context_shadow("opencode", "ses_first", max_chars=12000, profile="opencode-auto")
+    for policy in ("memory-v2", "memory-r1-v1"):
+        txt = shadow[policy]["text"]
+        snap = _extract_block(txt, "budget_snapshot")
+        assert snap is not None and snap["phase"] == "wind_down" and snap["remaining_pct"] == 10.0
+        specs = _extract_block(txt, "node_specialists")
+        assert specs is not None and len(specs) == 2
+        by_label = {item["label"]: item for item in specs}
+        # Completed specialist keeps readable ref AND intact 108-char input ref (never mid-string sliced).
+        assert by_label["Independent check"]["ref"] == f"spec/{sp_ok['task_id']}"
+        assert by_label["Independent check"]["inputs"] == [long_ref]
+        assert _call(svc, "ses_first", "query", f"q-long-{policy}", ref=by_label["Independent check"]["inputs"][0])["kind"] == "publication-item"
+        # Cancelled specialist with no artifact omits 'ref' and marks report="none".
+        assert "ref" not in by_label["Cancelled early"]
+        assert by_label["Cancelled early"]["task_id"] == sp_cancel["task_id"]
+        assert by_label["Cancelled early"]["report"] == "none"
+
+    # 3) Takeover node_core session on the same node sees history with report="parent_only" (no auth-failing 'ref').
+    _finish_node(svc, "ses_first", task["task_id"], "r1")
+    _call(svc, "ses_second", "open", "open-2", root=str(root), cwd=str(root), session_role="node_core", node_id=node["node_id"])
+    _call(svc, "ses_second", "focus", "focus-2", node_id=node["node_id"], role="core", mode="auto")
+    shadow2 = store.context_shadow("opencode", "ses_second", max_chars=12000, profile="opencode-auto")
+    for policy in ("memory-v2", "memory-r1-v1"):
+        specs2 = _extract_block(shadow2[policy]["text"], "node_specialists")
+        assert specs2 is not None
+        by_label2 = {item["label"]: item for item in specs2}
+        assert "ref" not in by_label2["Independent check"]
+        assert by_label2["Independent check"]["task_id"] == sp_ok["task_id"]
+        assert by_label2["Independent check"]["report"] == "parent_only"
+

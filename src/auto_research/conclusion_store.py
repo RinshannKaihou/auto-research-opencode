@@ -157,6 +157,7 @@ class ConclusionStore:
                 raise ValidationError("conclusion fields must be an object")
             evidence = None
             unresolved_summary = None
+            unresolved_total = 0
             export_to = fields.get('export_to')
             if evidence_contract:
                 if db.execute("SELECT 1 FROM workflow_intents WHERE kind='exploration_work' AND state IN ('pending','waiting_budget') "
@@ -198,29 +199,77 @@ class ConclusionStore:
                     if all_challenges:
                         parsed_check = frozen_refs.parse(final_ref)
                         pub_id = parsed_check.get('publication_id')
+                        item_id = parsed_check.get('item_id')
                         pub_prefix = f"pub/{pub_id}" if pub_id else None
-                        pinned_claims = set()
+                        is_whole_pub = parsed_check.get('form') == 'publication'
+
+                        # Match frozen file content identity so republishing identical bytes under a
+                        # new publication ID cannot silently bypass an unresolved file challenge.
+                        final_objects: set[tuple[str, str | None]] = set()
+                        final_res = frozen_refs.resolve(db, self.root, final_ref)
+                        if final_res.get('object'):
+                            final_objects.add((final_res['object']['version'], final_res.get('subpath')))
+                        elif is_whole_pub and pub_id:
+                            for irow in db.execute(
+                                'SELECT object_version FROM publication_items WHERE publication_id=? AND object_version IS NOT NULL',
+                                (pub_id,),
+                            ):
+                                final_objects.add((irow['object_version'], None))
+
+                        def _same_frozen_object(ch_ver: str, ch_sub: str | None) -> bool:
+                            for f_ver, f_sub in final_objects:
+                                if ch_ver != f_ver:
+                                    continue
+                                if not ch_sub or not f_sub:
+                                    return True
+                                if ch_sub == f_sub or ch_sub.startswith(f_sub + '/') or f_sub.startswith(ch_sub + '/'):
+                                    return True
+                            return False
+
+                        pinned_claims: set[str] = set()
                         if pub_id:
-                            pinned_claims = {
+                            all_pub_claims = {
                                 f"knowledge/{row['knowledge_id']}@{row['revision']}"
                                 for row in db.execute(
                                     'SELECT knowledge_id, revision FROM publication_knowledge WHERE publication_id=?',
                                     (pub_id,),
                                 )
                             }
+                            if is_whole_pub or not item_id:
+                                pinned_claims = all_pub_claims
+                            else:
+                                all_item_claims: set[str] = set()
+                                final_item_claims: set[str] = set()
+                                for irow in db.execute(
+                                    'SELECT item_id, knowledge_refs FROM publication_items WHERE publication_id=?',
+                                    (pub_id,),
+                                ):
+                                    refs = set(json.loads(irow['knowledge_refs'] or '[]'))
+                                    all_item_claims.update(refs)
+                                    if irow['item_id'] == item_id:
+                                        final_item_claims.update(refs)
+                                pinned_claims = (all_pub_claims - all_item_claims) | final_item_claims
+
                         direct_challenges = []
+                        other_challenges = []
                         for ch in all_challenges:
                             target = ch['target_ref']
                             is_direct = (
                                 target == final_ref
                                 or target in pinned_claims
-                                or (
-                                    pub_prefix is not None
-                                    and (target == pub_prefix or target.startswith(pub_prefix + '#'))
-                                )
+                                or (pub_prefix is not None and target == pub_prefix)
+                                or (is_whole_pub and pub_prefix is not None and target.startswith(pub_prefix + '#'))
                             )
+                            if not is_direct and final_objects and frozen_refs.is_frozen(target):
+                                ch_res = frozen_refs.resolve(db, self.root, target)
+                                if ch_res.get('object') and _same_frozen_object(
+                                    ch_res['object']['version'], ch_res.get('subpath')
+                                ):
+                                    is_direct = True
                             if is_direct:
                                 direct_challenges.append(ch)
+                            else:
+                                other_challenges.append(ch)
                         if direct_challenges and outcome == 'answered' and status == 'reviewed':
                             sample = ', '.join(
                                 f"{row['target_ref']} (review_event={row['event_id']})"
@@ -232,8 +281,10 @@ class ConclusionStore:
                                 f"Dispose of each challenge with research_dispose, downgrade review.status='partial' "
                                 f"with limitations, or downgrade outcome='partial' with gaps."
                             )
+                        ordered_challenges = direct_challenges + other_challenges
+                        unresolved_total = len(ordered_challenges)
                         unresolved_summary = []
-                        for ch in all_challenges[:16]:
+                        for ch in ordered_challenges[:16]:
                             ev_refs = json.loads(ch['evidence_refs']) if ch['evidence_refs'] else []
                             entry = {
                                 'target_ref': ch['target_ref'],
@@ -302,6 +353,8 @@ class ConclusionStore:
                 value['evidence'] = evidence
             if unresolved_summary:
                 value['unresolved_challenges'] = unresolved_summary
+                if unresolved_total > len(unresolved_summary):
+                    value['unresolved_challenges_total'] = unresolved_total
             attempt = db.execute('SELECT * FROM attempts WHERE association_id=? AND ended_at IS NULL',
                                  (association['association_id'],)).fetchone()
             if attempt:
