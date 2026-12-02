@@ -1896,6 +1896,23 @@ class MemoryStore:
                 },
             ),
         ]
+        budget_snapshot = None
+        if coordinator and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+            budget = self.runtime_budget_summary(db)
+            if budget.get('available'):
+                ub = budget.get('usage_breakdown') or {}
+                total_in = int(ub.get('input_uncached') or 0) + int(ub.get('cache_read') or 0)
+                if total_in > 0 or int(ub.get('output_gen') or 0) > 0 or budget.get('remaining_wall_seconds') is not None:
+                    budget_snapshot = {
+                        'gen': int(ub.get('output_gen') or 0),
+                        'uncached_in': int(ub.get('input_uncached') or 0),
+                        'cache_hit_pct': round(100.0 * int(ub.get('cache_read') or 0) / total_in, 1) if total_in > 0 else 0.0,
+                        'compaction': int(ub.get('compaction_tokens') or 0),
+                    }
+                    if budget.get('remaining_wall_seconds') is not None:
+                        budget_snapshot['remaining_wall_s'] = budget['remaining_wall_seconds']
+        if budget_snapshot is not None:
+            blocks.append(('budget_snapshot', budget_snapshot))
         if policy == "memory-r1-v1":
             from .context_policy import render_context
             if decision_refs is not None and not isinstance(decision_refs, list):
@@ -1937,21 +1954,6 @@ class MemoryStore:
             blocks.insert(0,('review_challenges',{'total':len(challenges),
                 'items':challenge_items,
                 'expand':{'collection':'critical_now','kind':'review_challenge'}}))
-        if coordinator and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
-            budget = self.runtime_budget_summary(db)
-            if budget.get('available'):
-                ub = budget.get('usage_breakdown') or {}
-                total_in = int(ub.get('input_uncached') or 0) + int(ub.get('cache_read') or 0)
-                if total_in > 0 or int(ub.get('output_gen') or 0) > 0 or budget.get('remaining_wall_seconds') is not None:
-                    snap = {
-                        'gen': int(ub.get('output_gen') or 0),
-                        'uncached_in': int(ub.get('input_uncached') or 0),
-                        'cache_hit_pct': round(100.0 * int(ub.get('cache_read') or 0) / total_in, 1) if total_in > 0 else 0.0,
-                        'compaction': int(ub.get('compaction_tokens') or 0),
-                    }
-                    if budget.get('remaining_wall_seconds') is not None:
-                        snap['remaining_wall_s'] = budget['remaining_wall_seconds']
-                    blocks.append(('budget_snapshot', snap))
         rendered: list[str] = []
         omitted: list[str] = []
         used = 0

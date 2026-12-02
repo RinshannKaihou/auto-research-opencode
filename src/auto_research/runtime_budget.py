@@ -1099,24 +1099,81 @@ class RuntimeStore:
                     source_sequence=db.execute('SELECT COALESCE(MAX(event_id),0) FROM events').fetchone()[0])
 
     def runtime_native_event(self, host, session, fields, operation):
+        def _record_usage_gap(db, source_key, purpose, reason, details_obj):
+            if db.execute('PRAGMA user_version').fetchone()[0] < 5:
+                return
+            exists = db.execute(
+                'SELECT 1 FROM usage_coverage_gaps WHERE source_key=?', (source_key,)
+            ).fetchone()
+            if exists:
+                return
+            at = timestamp()
+            gap_value = {
+                'gap_id': str(uuid4()),
+                'source_key': source_key,
+                'session_id': session,
+                'purpose': purpose,
+                'reason': reason,
+                'details': details_obj,
+                'state': 'open',
+                'created_at': at,
+                'updated_at': at,
+            }
+            db.execute(
+                'INSERT INTO usage_coverage_gaps VALUES (?,?,?,?,?,?,?,?,?)',
+                (
+                    gap_value['gap_id'],
+                    gap_value['source_key'],
+                    gap_value['session_id'],
+                    gap_value['purpose'],
+                    gap_value['reason'],
+                    json.dumps(gap_value['details'], sort_keys=True),
+                    gap_value['state'],
+                    gap_value['created_at'],
+                    gap_value['updated_at'],
+                ),
+            )
+            self._event(db, 'usage.coverage-gap', gap_value)
+
+        def _validate_tokens(raw_tokens):
+            values = [
+                raw_tokens['input'],
+                raw_tokens['output'],
+                raw_tokens['reasoning'],
+                raw_tokens['cache']['read'],
+                raw_tokens['cache']['write'],
+            ]
+            if any(type(n) not in {float, int} or not math.isfinite(n) or n < 0 for n in values):
+                raise ValidationError('Invalid native token usage')
+            return values
+
         def work(db):
             phase = fields['phase']
             key = fields['source_key']
             if phase not in {'started','completed','failed'}:
                 raise ValidationError('Unknown native usage phase')
             row = db.execute('SELECT * FROM usage_observations WHERE source_key=?',(key,)).fetchone()
+            matched_request_key = None
             if not row and fields.get('request_key'):
                 row = db.execute('SELECT * FROM usage_observations WHERE source_key=?',(fields['request_key'],)).fetchone()
                 if row:
-                    db.execute('UPDATE usage_observations SET source_key=? WHERE observation_id=?',(key,row['observation_id']))
+                    matched_request_key = fields['request_key']
             if row and 'native_phase' not in json.loads(row['details']):
                 raise ConflictError('Native source key belongs to an existing non-native observation')
             if not row:
                 context = self._invocation_context(db,host,session) if phase=='started' else dict(
                     association_id=None,attempt_id=None,node_id=None,generation=None)
+                if phase != 'started':
+                    assoc = db.execute(
+                        'SELECT association_id FROM associations WHERE host_id=? AND session_id=? ORDER BY rowid DESC LIMIT 1',
+                        (host, session),
+                    ).fetchone()
+                    if assoc:
+                        context['association_id'] = assoc['association_id']
                 model = fields.get('model') or {}
                 details = {'generation':context['generation'],'variant':model.get('variant'),'native_phase':'started',
-                           'binding':'frozen' if phase=='started' else 'unknown','source_kind':fields.get('kind','primary')}
+                           'binding':'frozen' if phase=='started' else 'unknown','source_kind':fields.get('kind','primary'),
+                           'session_id': session}
                 db.execute('INSERT INTO usage_observations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                            (str(uuid4()),key,context['association_id'],context['attempt_id'],context['node_id'],
                             'conversation' if fields.get('kind','primary')=='primary' else fields['kind'],
@@ -1124,22 +1181,158 @@ class RuntimeStore:
                 row = db.execute('SELECT * FROM usage_observations WHERE source_key=?',(key,)).fetchone()
             if phase != 'started':
                 details = json.loads(row['details'])
+                details['session_id'] = session
                 tokens = fields.get('tokens')
-                amount = None
-                if tokens is not None:
-                    values = [tokens['input'],tokens['output'],tokens['reasoning'],tokens['cache']['read'],tokens['cache']['write']]
-                    if any(type(n) not in {float,int} or not math.isfinite(n) or n<0 for n in values):
-                        raise ValidationError('Invalid native token usage')
-                    amount = sum(values)
                 cost = fields.get('cost')
-                if cost is not None and (type(cost) not in {float,int} or not math.isfinite(cost) or cost<0):
-                    raise ValidationError('Invalid native cost')
+                amount = None
+
+                if 'aggregate_tokens' in fields and tokens is None:
+                    agg_tokens = fields.get('aggregate_tokens')
+                    agg_cost = fields.get('aggregate_cost')
+                    if agg_tokens is None:
+                        raise ValidationError('aggregate_tokens must be provided when reconciling aggregate usage')
+                    agg_in, agg_out, agg_reas, agg_cr, agg_cw = _validate_tokens(agg_tokens)
+                    if agg_cost is not None and (type(agg_cost) not in {float, int} or not math.isfinite(agg_cost) or agg_cost < 0):
+                        raise ValidationError('Invalid native aggregate cost')
+
+                    cur_rowid = db.execute(
+                        'SELECT rowid FROM usage_observations WHERE observation_id=?',
+                        (row['observation_id'],),
+                    ).fetchone()[0]
+                    prior_rows = list(db.execute(
+                        """
+                        SELECT u.rowid AS _rowid, u.observation_id, u.source_key, u.purpose, u.amount, u.completeness, u.details
+                        FROM usage_observations u
+                        LEFT JOIN associations a USING(association_id)
+                        WHERE u.observation_id != ?
+                          AND u.purpose != 'tool_execution'
+                          AND NOT (
+                            u.purpose != 'conversation'
+                            AND json_extract(u.details, '$.native_phase') = 'started'
+                            AND u.rowid > ?
+                          )
+                          AND (
+                            a.session_id = ?
+                            OR json_extract(u.details, '$.session_id') = ?
+                            OR u.source_key LIKE ?
+                            OR u.source_key LIKE ?
+                          )
+                        """,
+                        (row['observation_id'], cur_rowid, session, session, f'step:{session}:%', f'aux:{session}:%'),
+                    ))
+                    has_open_gap = (
+                        db.execute('PRAGMA user_version').fetchone()[0] >= 5
+                        and db.execute(
+                            "SELECT 1 FROM usage_coverage_gaps WHERE session_id=? AND state='open' LIMIT 1",
+                            (session,),
+                        ).fetchone() is not None
+                    )
+                    source_kind = fields.get('kind') or details.get('source_kind') or row['purpose']
+                    incomplete_baseline = has_open_gap or (source_kind == 'compaction' and not prior_rows)
+                    base_in = base_out = base_reas = base_cr = base_cw = 0.0
+                    base_cost = 0.0
+                    base_cost_complete = True
+                    for prow in prior_rows:
+                        if prow['completeness'] != 'actual':
+                            incomplete_baseline = True
+                            break
+                        try:
+                            pdet = json.loads(prow['details'] or '{}')
+                        except ValueError:
+                            incomplete_baseline = True
+                            break
+                        ptok = pdet.get('tokens')
+                        if not isinstance(ptok, dict):
+                            incomplete_baseline = True
+                            break
+                        pcache = ptok.get('cache') if isinstance(ptok.get('cache'), dict) else {}
+                        base_in += float(ptok.get('input') or 0)
+                        base_out += float(ptok.get('output') or 0)
+                        base_reas += float(ptok.get('reasoning') or 0)
+                        base_cr += float(pcache.get('read') or 0)
+                        base_cw += float(pcache.get('write') or 0)
+                        pcost = pdet.get('cost')
+                        if isinstance(pcost, (int, float)) and math.isfinite(pcost) and pcost >= 0:
+                            base_cost += float(pcost)
+                        else:
+                            base_cost_complete = False
+
+                    if incomplete_baseline:
+                        details['aggregate_reconcile'] = 'baseline_incomplete'
+                        _record_usage_gap(
+                            db,
+                            f'agg-baseline:{key}',
+                            str(source_kind),
+                            'baseline_incomplete_for_aggregate_delta',
+                            {'source_key': key, 'prior_rows': len(prior_rows), 'has_open_gap': has_open_gap},
+                        )
+                    elif (
+                        agg_in < base_in
+                        or agg_out < base_out
+                        or agg_reas < base_reas
+                        or agg_cr < base_cr
+                        or agg_cw < base_cw
+                        or (agg_cost is not None and base_cost_complete and agg_cost + 1e-9 < base_cost)
+                    ):
+                        details['aggregate_reconcile'] = 'baseline_diverged'
+                        _record_usage_gap(
+                            db,
+                            f'agg-diverged:{key}',
+                            str(source_kind),
+                            'aggregate_below_persisted_baseline',
+                            {'source_key': key, 'aggregate_tokens': agg_tokens, 'base_input': base_in},
+                        )
+                    else:
+                        d_in = agg_in - base_in
+                        d_out = agg_out - base_out
+                        d_reas = agg_reas - base_reas
+                        d_cr = agg_cr - base_cr
+                        d_cw = agg_cw - base_cw
+                        d_sum = d_in + d_out + d_reas + d_cr + d_cw
+                        if d_sum > 0:
+                            tokens = {
+                                'input': int(d_in) if float(d_in).is_integer() else d_in,
+                                'output': int(d_out) if float(d_out).is_integer() else d_out,
+                                'reasoning': int(d_reas) if float(d_reas).is_integer() else d_reas,
+                                'cache': {
+                                    'read': int(d_cr) if float(d_cr).is_integer() else d_cr,
+                                    'write': int(d_cw) if float(d_cw).is_integer() else d_cw,
+                                },
+                            }
+                            amount = int(d_sum) if float(d_sum).is_integer() else d_sum
+                            if agg_cost is not None and base_cost_complete:
+                                cost = round(max(0.0, float(agg_cost) - base_cost), 9)
+                            else:
+                                cost = None
+                            details['aggregate_reconcile'] = 'exact_from_ledger'
+                        else:
+                            # Zero delta against persisted baseline (e.g., aggregate matching the
+                            # just-completed primary step): leave the open aux request_key untouched!
+                            return {
+                                'source_key': matched_request_key or key,
+                                'binding': details['binding'],
+                                'reconciled': False,
+                                'aggregate_reconcile': 'zero_delta',
+                            }
+                else:
+                    if tokens is not None:
+                        values = _validate_tokens(tokens)
+                        amount = sum(values)
+                    if cost is not None and (type(cost) not in {float,int} or not math.isfinite(cost) or cost<0):
+                        raise ValidationError('Invalid native cost')
+
+                if matched_request_key is not None:
+                    db.execute('UPDATE usage_observations SET source_key=? WHERE observation_id=?', (key, row['observation_id']))
                 details.update(native_phase=phase,tokens=tokens,cost=cost)
                 db.execute('INSERT INTO usage_adjustments VALUES(?,?,?,?,?,?,?)',
                     (str(uuid4()),row['observation_id'],row['amount'],amount,'actual' if amount is not None else 'unknown',json.dumps(details),timestamp()))
                 db.execute('UPDATE usage_observations SET amount=?,completeness=?,details=? WHERE source_key=?',
                            (amount,'actual' if amount is not None else 'unknown',json.dumps(details),key))
-            return {'source_key':key,'binding':json.loads(row['details'])['binding']}
+            result_payload = {'source_key': key, 'binding': json.loads(row['details'])['binding']}
+            if phase != 'started' and 'aggregate_tokens' in fields:
+                result_payload['reconciled'] = amount is not None
+                result_payload['aggregate_reconcile'] = details.get('aggregate_reconcile')
+            return result_payload
         intent = {key:value for key,value in fields.items() if key!='request_key'}
         return self._mutate('runtime.native_event',dict(host=host,session=session,fields=intent),operation,work)
 
@@ -1519,46 +1712,155 @@ class RuntimeStore:
             payload['message_id'] = message_id
         return self._mutate('runtime.reserve',payload,operation,work)
 
-    def _best_deliverable(self, db):
+    def set_project_deliverable(self, ref: str, operation: str):
+        """Explicitly record the project's designated deliverable frozen ref in project.config."""
+        from . import frozen_refs
+        if not isinstance(ref, str) or not ref.strip() or not frozen_refs.is_frozen(ref.strip()):
+            raise ValidationError('current_deliverable_ref must be a frozen file reference')
+        ref = ref.strip()
+
+        def work(db):
+            resolution, path = frozen_refs.open(db, self.root, ref)
+            if resolution['outcome'] != 'resolved' or path is None or not path.is_file():
+                raise ValidationError(f'Deliverable reference does not resolve to a frozen file: {ref}')
+            project = self._project(db)
+            config = dict(project['config'])
+            config['current_deliverable_ref'] = ref
+            db.execute('UPDATE project SET config=? WHERE project_id=?', (json.dumps(config, sort_keys=True), project['project_id']))
+            self._event(db, 'project.deliverable_set', {'ref': ref, 'sha256': resolution['object']['version']})
+            return {'current_deliverable_ref': ref, 'sha256': resolution['object']['version']}
+        return self._mutate('project.deliverable_set', {'ref': ref}, operation, work)
+
+    def _describe_frozen_deliverable(self, db, ref: str, source: str):
+        from . import frozen_refs
+        resolution, path = frozen_refs.open(db, self.root, ref)
+        if resolution['outcome'] != 'resolved' or path is None or not path.is_file():
+            return None
+        parsed = frozen_refs.parse(ref)
+        pub_id = parsed.get('publication_id')
+        item_id = parsed.get('item_id')
+        status = None
+        node_id = None
+        source_path = None
+        created_at = None
+        if pub_id:
+            pub = db.execute(
+                'SELECT status, node_id, created_at FROM publications WHERE publication_id=?',
+                (pub_id,),
+            ).fetchone()
+            if pub:
+                status, node_id, created_at = pub['status'], pub['node_id'], pub['created_at']
+            if item_id:
+                item = db.execute(
+                    'SELECT source_path FROM publication_items WHERE publication_id=? AND item_id=?',
+                    (pub_id, item_id),
+                ).fetchone()
+                if item:
+                    source_path = item['source_path']
+        return {
+            'ref': ref,
+            'source': source,
+            'publication_id': pub_id,
+            'item_id': item_id,
+            'status': status,
+            'node_id': node_id,
+            'sha256': resolution['object']['version'],
+            'bytes': path.stat().st_size,
+            'source_path': source_path,
+            'created_at': created_at,
+        }
+
+    def _explicit_project_deliverable(self, db, generation: int | None = None):
+        """Return ONLY an explicitly designated project-level deliverable ref; never guess from node outputs."""
+        config = self._project(db)['config']
+        explicit_ref = config.get('current_deliverable_ref')
+        if isinstance(explicit_ref, str) and explicit_ref.strip():
+            described = self._describe_frozen_deliverable(db, explicit_ref.strip(), 'project_config')
+            if described is not None:
+                return described
+        # Check conclusion_publications bound to an explicit conclusion_draft for the current generation.
+        has_cp = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conclusion_publications'"
+        ).fetchone()
+        if has_cp:
+            if generation is None:
+                row = db.execute('SELECT generation FROM workflow_project WHERE id=1').fetchone()
+                generation = row['generation'] if row else 0
+            bound = db.execute(
+                """
+                SELECT cp.publication_id, cp.report_item_id
+                FROM conclusion_publications cp
+                JOIN conclusion_drafts cd USING(draft_id)
+                WHERE cd.generation=?
+                ORDER BY cp.rowid DESC LIMIT 1
+                """,
+                (generation,),
+            ).fetchone()
+            if bound:
+                ref = f"pub/{bound['publication_id']}#{bound['report_item_id']}"
+                described = self._describe_frozen_deliverable(db, ref, 'conclusion_draft')
+                if described is not None:
+                    return described
+        return None
+
+    def _candidate_materials(self, db, limit: int = 10) -> list[dict]:
+        """List recent frozen publication file items separately from explicit project deliverables."""
         from .publication_display import DISPLAY_ID, DISPLAY_KIND
-        for target_status in ('complete', 'partial'):
-            pubs = list(db.execute(
-                "SELECT publication_id,status,node_id,summary,created_at FROM publications "
-                "WHERE status=? ORDER BY rowid DESC LIMIT 20",
-                (target_status,),
+        pubs = list(db.execute(
+            "SELECT publication_id,status,node_id,summary,created_at FROM publications ORDER BY rowid DESC LIMIT 30"
+        ))
+        candidates: list[dict] = []
+        for pub in pubs:
+            items = list(db.execute(
+                "SELECT item_id,kind,object_version,object_kind,source_path,content "
+                "FROM publication_items WHERE publication_id=? ORDER BY rowid DESC",
+                (pub['publication_id'],),
             ))
-            for pub in pubs:
-                items = list(db.execute(
-                    "SELECT item_id,kind,object_version,object_kind,source_path,content "
-                    "FROM publication_items WHERE publication_id=? ORDER BY rowid DESC",
-                    (pub['publication_id'],),
-                ))
-                primary_id = None
-                for item in items:
-                    if item['item_id'] == DISPLAY_ID and item['kind'] == DISPLAY_KIND:
-                        try:
-                            primary_id = json.loads(item['content']).get('primary_item_id')
-                        except ValueError:
-                            primary_id = None
-                file_items = [
-                    item for item in items
-                    if item['item_id'] != DISPLAY_ID and item['kind'] != DISPLAY_KIND
-                    and item['object_kind'] == 'file' and item['object_version']
-                ]
-                if not file_items:
+            primary_id = None
+            for item in items:
+                if item['item_id'] == DISPLAY_ID and item['kind'] == DISPLAY_KIND:
+                    try:
+                        primary_id = json.loads(item['content']).get('primary_item_id')
+                    except ValueError:
+                        primary_id = None
+            for item in items:
+                if (
+                    item['item_id'] == DISPLAY_ID
+                    or item['kind'] == DISPLAY_KIND
+                    or item['object_kind'] != 'file'
+                    or not item['object_version']
+                ):
                     continue
-                chosen = next((i for i in file_items if i['item_id'] == primary_id), file_items[0])
-                return {
-                    'ref': f"pub/{pub['publication_id']}#{chosen['item_id']}",
+                obj_path = Path(self.meta) / 'objects' / item['object_version']
+                size_bytes = obj_path.stat().st_size if obj_path.is_file() else None
+                candidates.append({
+                    'ref': f"pub/{pub['publication_id']}#{item['item_id']}",
                     'publication_id': pub['publication_id'],
-                    'item_id': chosen['item_id'],
+                    'item_id': item['item_id'],
+                    'kind': item['kind'],
                     'status': pub['status'],
                     'node_id': pub['node_id'],
-                    'sha256': chosen['object_version'],
-                    'source_path': chosen['source_path'],
+                    'source_path': item['source_path'],
+                    'sha256': item['object_version'],
+                    'bytes': size_bytes,
+                    'is_primary_display': item['item_id'] == primary_id,
                     'created_at': pub['created_at'],
-                }
-        return None
+                })
+        # Surface answer/report materials ahead of auxiliary code/data scripts without mislabeling them as final.
+        def _rank(entry: dict):
+            kind = str(entry.get('kind') or '').lower()
+            item_id = str(entry.get('item_id') or '').lower()
+            src = str(entry.get('source_path') or '').lower()
+            is_answer = kind == 'answer' or item_id == 'answer' or src.endswith('/answer.md') or src == 'answer.md'
+            is_report = kind == 'report' or bool(entry.get('is_primary_display'))
+            is_aux = kind in {'data', 'code', 'script'}
+            return (0 if is_answer else 1 if is_report and not is_aux else 2 if not is_aux else 3)
+        candidates.sort(key=_rank)
+        return candidates[:limit]
+
+    def _best_deliverable(self, db):
+        """Compatibility alias returning ONLY the explicitly designated project deliverable (never guessed)."""
+        return self._explicit_project_deliverable(db)
 
     def runtime_budget_stop(self, host, session, operation):
         def work(db):
@@ -1582,7 +1884,8 @@ class RuntimeStore:
                 outcome = 'cancelled' if task['state'] == 'queued' else 'unverified'
                 self.exploration_record_result(db, task['node_id'], f"task:{task['task_id']}:{outcome}",
                     outcome, None, {'task_id': task['task_id'], 'reason': 'budget_exhausted'})
-            best = self._best_deliverable(db)
+            best = self._explicit_project_deliverable(db, generation=state['generation'])
+            candidates = self._candidate_materials(db)
             unresolved = []
             if db.execute('PRAGMA user_version').fetchone()[0] >= 11:
                 from .review_lifecycle import extract_challenge_specialist_id, unresolved_challenges
@@ -1601,16 +1904,36 @@ class RuntimeStore:
                     unresolved.append(entry)
             exported_path = None
             export_error = None
+            export_skipped_reason = None
+            existing_target = None
             export_target = self._project(db)['config'].get('timeout_export_path')
-            if best and isinstance(export_target, str) and export_target.strip():
+            if isinstance(export_target, str) and export_target.strip():
+                target_rel = export_target.strip()
                 try:
                     from . import artifact_ops
-                    exported = artifact_ops.export_frozen_file(
-                        db, self.root, self.root, best['ref'], export_target.strip(), overwrite=False
-                    )
-                    exported_path = exported['target_path']
-                except Exception as exc:
-                    export_error = str(exc)
+                    ws_info = artifact_ops.hash_workspace_file(self.root, target_rel)
+                    if ws_info.get('exists'):
+                        existing_target = {
+                            'path': ws_info['path'],
+                            'sha256': ws_info['sha256'],
+                            'bytes': ws_info['bytes'],
+                        }
+                except Exception:
+                    pass
+                if best is None:
+                    export_skipped_reason = 'no_explicit_project_deliverable'
+                else:
+                    try:
+                        from . import artifact_ops
+                        exported = artifact_ops.export_frozen_file(
+                            db, self.root, self.root, best['ref'], target_rel, overwrite=False
+                        )
+                        if exported.get('exact_match') is True and exported.get('target_sha256') == best['sha256']:
+                            exported_path = exported['target_path']
+                        else:
+                            export_error = 'Exported file SHA-256 verification did not match frozen deliverable'
+                    except Exception as exc:
+                        export_error = str(exc)
             timeout_delivery = {
                 'status': 'timeout' if (state.get('reason') or 'wall_clock') == 'wall_clock' else 'budget_exhausted',
                 'formal_concluded': False,
@@ -1620,8 +1943,12 @@ class RuntimeStore:
                 'best_deliverable_ref': best['ref'] if best else None,
                 'best_deliverable_sha256': best['sha256'] if best else None,
                 'best_deliverable_status': best['status'] if best else None,
+                'deliverable_source': best['source'] if best else None,
+                'candidate_materials': candidates,
                 'exported_path': exported_path,
                 **({'export_error': export_error} if export_error else {}),
+                **({'export_skipped_reason': export_skipped_reason} if export_skipped_reason else {}),
+                **({'existing_target_workspace': existing_target} if existing_target else {}),
                 'unresolved_challenges': unresolved,
                 'incomplete_tasks': [
                     {'task_id': t['task_id'], 'node_id': t['node_id'], 'prior_state': t['state']}

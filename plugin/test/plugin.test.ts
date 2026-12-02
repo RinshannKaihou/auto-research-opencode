@@ -884,6 +884,99 @@ test('PR-3 1.7: compaction aggregate delta backfills usage_observations includin
   expect(totalObserved).toBe(66600)
 })
 
+test('PR-3 1.7: plugin restart recovers persisted baseline from SQLite without double-counting into compaction and opens gap on incomplete baseline', async () => {
+  // Session before plugin restart: primary step records 1,000 input tokens, cost 1.0.
+  const first = await load()
+  await first.command('auto', 'ses_main', { goal: 'restart compaction baseline fixture' })
+  first.events.push({ id: 'pre-s1', type: 'session.step.started', data: { sessionID: 'ses_main', assistantMessageID: 'm_pre', model: { id: 'm', providerID: 'p' } } })
+  first.events.push({
+    id: 'pre-e1',
+    type: 'session.step.ended',
+    data: {
+      sessionID: 'ses_main',
+      assistantMessageID: 'm_pre',
+      tokens: { input: 1000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 1.0,
+    },
+  })
+  await until(async () => {
+    const u = await first.call('research_query', 'ses_main', { collection: 'usage' })
+    return u.items.some((r: any) => r.source_key === 'step:ses_main:m_pre' && r.completeness === 'actual')
+  }, 'pre-restart step persisted')
+
+  // Simulate plugin restart: brand-new plugin instance & empty NativeObservations against same project ledger.
+  simulateDeadHost()
+  const second = await load()
+  await until(async () => (await second.summary()).run.state === 'paused', 'second instance cold-recovered')
+  await second.hooks.get('model.request')!({ sessionID: 'ses_main', kind: 'compaction', model: { id: 'm', providerID: 'p' } })
+  second.events.push({
+    id: 'post-agg-1',
+    type: 'session.usage.updated',
+    data: {
+      sessionID: 'ses_main',
+      tokens: { input: 1100, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 1.1,
+    },
+  })
+  await until(async () => {
+    const u = await second.call('research_query', 'ses_main', { collection: 'usage' })
+    return u.items.some((r: any) => r.source_key === 'aux-agg:post-agg-1' && r.completeness === 'actual')
+  }, 'post-restart compaction reconciled', 4000)
+
+  const rows = (await second.call('research_query', 'ses_main', { collection: 'usage' })).items
+  const comp = rows.find((r: any) => r.source_key === 'aux-agg:post-agg-1')
+  expect(comp?.amount).toBe(100)
+  expect(comp?.details?.tokens?.input).toBe(100)
+  expect(comp?.details?.cost).toBeCloseTo(0.1, 6)
+  const totalInput = rows.reduce((sum: number, r: any) => sum + Number(r.details?.tokens?.input ?? 0), 0)
+  const totalCost = rows.reduce((sum: number, r: any) => sum + Number(r.details?.cost ?? 0), 0)
+  expect(totalInput).toBe(1100)
+  expect(totalCost).toBeCloseTo(1.1, 6)
+
+  // Replay of the same aggregate event after another restart must NOT double count.
+  simulateDeadHost()
+  const third = await load()
+  await until(async () => (await third.summary()).run.state === 'paused', 'third instance cold-recovered')
+  await third.hooks.get('model.request')!({ sessionID: 'ses_main', kind: 'compaction', model: { id: 'm', providerID: 'p' } })
+  third.events.push({
+    id: 'post-agg-1',
+    type: 'session.usage.updated',
+    data: {
+      sessionID: 'ses_main',
+      tokens: { input: 1100, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 1.1,
+    },
+  })
+  await Bun.sleep(150)
+  const afterReplay = (await third.call('research_query', 'ses_main', { collection: 'usage' })).items
+  const totalInputAfterReplay = afterReplay.reduce((sum: number, r: any) => sum + Number(r.details?.tokens?.input ?? 0), 0)
+  expect(totalInputAfterReplay).toBe(1100)
+
+  // Incomplete baseline (earlier primary step failed with null tokens): compaction stays unknown and opens a usage_coverage_gap!
+  third.events.push({ id: 'inc-s', type: 'session.step.started', data: { sessionID: 'ses_main', assistantMessageID: 'm_inc', model: { id: 'm', providerID: 'p' } } })
+  third.events.push({ id: 'inc-e', type: 'session.step.failed', data: { sessionID: 'ses_main', assistantMessageID: 'm_inc', tokens: null, cost: null } })
+  await third.hooks.get('model.request')!({ sessionID: 'ses_main', kind: 'compaction', model: { id: 'm', providerID: 'p' } })
+  third.events.push({
+    id: 'post-agg-gap',
+    type: 'session.usage.updated',
+    data: {
+      sessionID: 'ses_main',
+      tokens: { input: 1500, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 1.5,
+    },
+  })
+  await until(async () => {
+    const u = await third.call('research_query', 'ses_main', { collection: 'usage' })
+    return u.items.some((r: any) => r.source_key === 'aux-agg:post-agg-gap')
+  }, 'incomplete-baseline row saved', 4000)
+  const gapUsage = (await third.call('research_query', 'ses_main', { collection: 'usage' })).items
+  const gapRow = gapUsage.find((r: any) => r.source_key === 'aux-agg:post-agg-gap')
+  expect(gapRow?.completeness).toBe('unknown')
+  expect(gapRow?.amount).toBeNull()
+  const gaps = (await third.call('research_query', 'ses_main', { collection: 'usage_gaps' })).items
+  expect(gaps.some((g: any) => g.reason === 'baseline_incomplete_for_aggregate_delta' && g.state === 'open')).toBe(true)
+})
+
 test('wall deadline interrupts an active native session without waiting for a model end event',async()=>{
   const host=await load()
   await host.command('auto','ses_main',{goal:'deadline fixture'})

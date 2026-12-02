@@ -9,23 +9,10 @@ interface TokenCounts {
   cache: { read: number; write: number }
 }
 
-interface RecordedTotals {
-  input: number
-  output: number
-  reasoning: number
-  cacheRead: number
-  cacheWrite: number
-  cost: number
-}
-
 interface AggregateSnapshot {
   eventID: string
   tokens: TokenCounts
   cost: number | null
-}
-
-function zeroTotals(): RecordedTotals {
-  return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }
 }
 
 function asNumber(value: unknown): number {
@@ -46,77 +33,57 @@ function parseTokens(raw: any): TokenCounts | null {
   }
 }
 
-function tokenSum(tokens: TokenCounts): number {
-  return tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write
-}
-
 export class NativeObservations {
   private auxiliary = new Map<string, string[]>()
   private seen = new Map<string, Set<string>>()
-  private seenSteps = new Map<string, Set<string>>()
-  private recorded = new Map<string, RecordedTotals>()
   private inFlightPrimary = new Map<string, number>()
   private pendingAggregate = new Map<string, AggregateSnapshot>()
+  private saveQueue = new Map<string, Promise<void>>()
   constructor(private research: Research, private log: Observations) {}
 
   forget(session: string): void {
     this.seen.delete(session)
-    this.seenSteps.delete(session)
-    this.recorded.delete(session)
     this.inFlightPrimary.delete(session)
     this.pendingAggregate.delete(session)
+    this.saveQueue.delete(session)
     for (const key of this.auxiliary.keys()) if (key.startsWith(session + ':')) this.auxiliary.delete(key)
   }
 
-  private addRecorded(session: string, tokens: TokenCounts | null, cost: unknown): void {
-    const totals = this.recorded.get(session) ?? zeroTotals()
-    if (tokens) {
-      totals.input += tokens.input
-      totals.output += tokens.output
-      totals.reasoning += tokens.reasoning
-      totals.cacheRead += tokens.cache.read
-      totals.cacheWrite += tokens.cache.write
-    }
-    if (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) {
-      totals.cost += cost
-    }
-    this.recorded.set(session, totals)
-  }
-
-  private nextPendingAux(session: string): { kind: string; requestKey: string } | null {
+  private peekPendingAux(session: string): { queueKey: string; kind: string; requestKey: string } | null {
     // Prioritize compaction queue first, then any other open auxiliary kind for this session.
     const preferred = `${session}:compaction`
     const keys = [preferred, ...[...this.auxiliary.keys()].filter(k => k.startsWith(session + ':') && k !== preferred)]
     for (const queueKey of keys) {
       const queue = this.auxiliary.get(queueKey)
       if (!queue?.length) continue
-      const requestKey = queue.shift()!
-      if (!queue.length) this.auxiliary.delete(queueKey)
-      return { kind: queueKey.slice(session.length + 1), requestKey }
+      return { queueKey, kind: queueKey.slice(session.length + 1), requestKey: queue[0]! }
     }
     return null
+  }
+
+  private consumePendingAux(queueKey: string, requestKey: string): void {
+    const queue = this.auxiliary.get(queueKey)
+    if (!queue?.length) return
+    const idx = queue.indexOf(requestKey)
+    if (idx !== -1) queue.splice(idx, 1)
+    if (!queue.length) this.auxiliary.delete(queueKey)
+  }
+
+  private enqueue(session: string, work: () => Promise<void>): Promise<void> {
+    const prior = this.saveQueue.get(session) ?? Promise.resolve()
+    const next = prior.then(work)
+    const tracked = next.finally(() => {
+      if (this.saveQueue.get(session) === tracked) this.saveQueue.delete(session)
+    })
+    this.saveQueue.set(session, tracked)
+    return tracked
   }
 
   private reconcileAggregate(session: string): void {
     if ((this.inFlightPrimary.get(session) ?? 0) > 0) return
     const snapshot = this.pendingAggregate.get(session)
     if (!snapshot) return
-    const totals = this.recorded.get(session) ?? zeroTotals()
-    const delta: TokenCounts = {
-      input: Math.max(0, snapshot.tokens.input - totals.input),
-      output: Math.max(0, snapshot.tokens.output - totals.output),
-      reasoning: Math.max(0, snapshot.tokens.reasoning - totals.reasoning),
-      cache: {
-        read: Math.max(0, snapshot.tokens.cache.read - totals.cacheRead),
-        write: Math.max(0, snapshot.tokens.cache.write - totals.cacheWrite),
-      },
-    }
-    if (tokenSum(delta) <= 0) {
-      this.pendingAggregate.delete(session)
-      return
-    }
-    const aux = this.nextPendingAux(session)
-    if (!aux) return
+    if (!this.peekPendingAux(session)) return
     const seen = this.seen.get(session) ?? new Set<string>()
     const dedupKey = `agg:${snapshot.eventID}`
     if (seen.has(dedupKey)) {
@@ -126,31 +93,50 @@ export class NativeObservations {
     seen.add(dedupKey)
     this.seen.set(session, seen)
     this.pendingAggregate.delete(session)
-    const deltaCost = snapshot.cost !== null ? Math.max(0, snapshot.cost - totals.cost) : null
-    this.addRecorded(session, delta, deltaCost)
-    void this.save(
-      session,
-      {
+    // Run inside the serialized per-session queue so earlier step.ended/aux:started writes
+    // are committed first, and only pop the aux entry if Python actually settled it (never on zero_delta).
+    void this.enqueue(session, async () => {
+      const aux = this.peekPendingAux(session)
+      if (!aux) return
+      const root = this.research.rootOf(session)
+      if (!root) return
+      const fields = {
         phase: 'completed',
         source_key: `aux-agg:${snapshot.eventID}`,
         kind: aux.kind,
         request_key: aux.requestKey,
-        tokens: delta,
-        cost: deltaCost,
-      },
-      dedupKey,
-    )
+        aggregate_tokens: snapshot.tokens,
+        aggregate_cost: snapshot.cost,
+      }
+      this.log.append(root, { ...fields, phase: 'native_usage', usage_phase: fields.phase, session_id: session, event_id: dedupKey })
+      try {
+        const res: any = await this.research.call('runtime_native_event', session, { fields }, `native:${dedupKey}`)
+        if (res?.aggregate_reconcile !== 'zero_delta') {
+          this.consumePendingAux(aux.queueKey, aux.requestKey)
+        }
+      } catch (error: any) {
+        this.log.append(root, {
+          phase: 'coverage_gap', source: 'native_usage', session_id: session, event_id: dedupKey,
+          error_code: error?.code ?? 'storage_unavailable',
+        })
+      }
+    })
   }
 
-  private async save(session: string, fields: Record<string, unknown>, id: string): Promise<void> {
+  private save(session: string, fields: Record<string, unknown>, id: string): Promise<void> {
     const root = this.research.rootOf(session)!
     this.log.append(root, { ...fields, phase: 'native_usage', usage_phase: fields.phase, session_id: session, event_id: id })
-    await this.research.call('runtime_native_event', session, { fields }, `native:${id}`).catch(error => {
-      this.log.append(root, {
-        phase: 'coverage_gap', source: 'native_usage', session_id: session, event_id: id,
-        error_code: error.code ?? 'storage_unavailable',
-      })
-    })
+    return this.enqueue(session, () =>
+      this.research.call('runtime_native_event', session, { fields }, `native:${id}`).then(
+        () => undefined,
+        error => {
+          this.log.append(root, {
+            phase: 'coverage_gap', source: 'native_usage', session_id: session, event_id: id,
+            error_code: error.code ?? 'storage_unavailable',
+          })
+        },
+      ),
+    )
   }
 
   modelRequest(request: any): void {
@@ -195,12 +181,6 @@ export class NativeObservations {
       void this.save(session, { phase: 'started', source_key: `step:${session}:${data.assistantMessageID}`, model: data.model }, event.id)
     } else if (type === 'session.step.ended' || type === 'session.step.failed') {
       const stepKey = `step:${session}:${data.assistantMessageID}`
-      const seenSteps = this.seenSteps.get(session) ?? new Set<string>()
-      if (!seenSteps.has(stepKey)) {
-        seenSteps.add(stepKey)
-        this.seenSteps.set(session, seenSteps)
-        this.addRecorded(session, parseTokens(data.tokens), data.cost ?? null)
-      }
       void this.save(session, {
         phase: type.endsWith('failed') ? 'failed' : 'completed',
         source_key: stepKey, tokens: data.tokens ?? null, cost: data.cost ?? null,
@@ -213,7 +193,6 @@ export class NativeObservations {
       this.seen.set(session, seen)
       const request_key = this.auxiliary.get(`${session}:${data.source}`)?.shift()
       if (!this.auxiliary.get(`${session}:${data.source}`)?.length) this.auxiliary.delete(`${session}:${data.source}`)
-      this.addRecorded(session, parseTokens(data.tokens), data.cost ?? null)
       void this.save(session, {
         phase: 'completed', source_key: `aux-event:${event.id}`, kind: data.source,
         ...(request_key ? { request_key } : {}), tokens: data.tokens, cost: data.cost,

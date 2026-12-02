@@ -259,11 +259,20 @@ def read_model(store, db, *, node_id=None, decision_refs=None, final_ref=None):
             risk('publication', ref, {'status': status, 'versions': check['result']['versions'],
                                      'targets_complete': check['targets_complete']}, {'ref': ref})
     if db.execute('PRAGMA user_version').fetchone()[0]>=11:
-        from .review_lifecycle import unresolved_challenges
+        from .review_lifecycle import extract_challenge_specialist_id, unresolved_challenges
         for review in unresolved_challenges(db):
-            risk('review_challenge',review['target_ref'],{'review_event':review['event_id'],
-                'obligation_id':review['obligation_id'],'review_ref':json.loads(review['evidence_refs'])[0],
-                'status':'unresolved'}, {'ref':review['target_ref']})
+            challenge_risk = {
+                'review_event': review['event_id'],
+                'obligation_id': review['obligation_id'],
+                'review_ref': json.loads(review['evidence_refs'])[0],
+                'status': 'unresolved',
+            }
+            if review['reason']:
+                challenge_risk['reason'] = review['reason'][:180]
+            spec_id = extract_challenge_specialist_id(review)
+            if spec_id:
+                challenge_risk['specialist_task_id'] = spec_id
+            risk('review_challenge', review['target_ref'], challenge_risk, {'ref': review['target_ref']})
     for ref in scope:
         if frozen_refs.is_frozen(ref):
             resolution=frozen_refs.resolve(db,store.root,ref)
@@ -685,8 +694,8 @@ def render_context(store, db, blocks, node_id, max_chars, *, decision_refs=None,
         raise ValidationError(f'Context budget too small for decision scope; requires at least {len(body())} characters')
     # Role/control and current task outrank degradable exploration samples:
     # fill them first so long route prose can never displace them.
-    for key in ('control_instructions', 'role_instructions', 'attempt', 'task', 'project'):
-        if block_map[key] is not None:
+    for key in ('control_instructions', 'role_instructions', 'attempt', 'task', 'project', 'budget_snapshot'):
+        if block_map.get(key) is not None:
             views[key] = block_map[key]
             if len(body()) > max_chars:
                 del views[key]
@@ -698,7 +707,8 @@ def render_context(store, db, blocks, node_id, max_chars, *, decision_refs=None,
         for item in model['critical_now']:
             index = {'kind': item['kind'], 'target': item['target'], 'ref': item['expand']['ref'],
                      'risk': {key: item['risk'][key] for key in
-                              ('status', 'result', 'check_index', 'retracted_ref', 'scope_unconfirmed','review_event')
+                              ('status', 'result', 'check_index', 'retracted_ref', 'scope_unconfirmed',
+                               'review_event', 'review_ref', 'reason', 'specialist_task_id')
                               if key in item['risk']}}
             entries = views['critical_now']['risk_index']
             entries.append(index)

@@ -27,6 +27,54 @@ def event(db, oid, action, reason, refs, scope, operation, actor):
         epistemic.read_bound(db), operation, encoded(actor), now())).lastrowid
 
 
+def _extract_specialist_report_body(path) -> tuple[str, dict | None]:
+    """Unwrap archived specialist JSON report into readable text plus metadata."""
+    raw = path.read_text(encoding='utf-8', errors='replace')
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return raw.strip(), None
+    if isinstance(parsed, dict) and isinstance(parsed.get('output'), list):
+        parts = [
+            str(part.get('text', ''))
+            for part in parsed['output']
+            if isinstance(part, dict) and part.get('type') == 'text'
+        ]
+        return '\n'.join(parts).strip(), parsed
+    return raw.strip(), parsed if isinstance(parsed, dict) else None
+
+
+def _validate_specialist_source(db, root, source_ref, resolved, spec_tid, *, complete: bool) -> dict:
+    """Verify specialist lineage, non-empty readable text, and completion eligibility."""
+    task = db.execute('SELECT * FROM specialist_tasks WHERE task_id=?', (spec_tid,)).fetchone()
+    if not task:
+        raise ValidationError('Specialist report does not match a known specialist task')
+    result = json.loads(task['result'] or '{}')
+    artifact = result.get('artifact') or {}
+    if not resolved.get('object') or artifact.get('version') != resolved['object']['version']:
+        raise ValidationError('Specialist report does not match the named specialist task output')
+    opened, path = frozen_refs.open(db, root, source_ref)
+    if opened['outcome'] != 'resolved' or not path or not path.is_file():
+        raise ValidationError('Specialist review report could not be opened')
+    report_text, report_meta = _extract_specialist_report_body(path)
+    if not report_text:
+        raise ValidationError('Specialist review report has no readable text')
+    incomplete_meta = bool(report_meta and (report_meta.get('incomplete') or report_meta.get('unverified')))
+    verified_complete = bool(task['state'] == 'completed' and task['exit_verified'] and not incomplete_meta)
+    if complete and not verified_complete:
+        raise ValidationError(
+            'Incomplete or unverified specialist report cannot mark review complete; '
+            'record readable preliminary findings with complete=False'
+        )
+    return {
+        'task': task,
+        'verified_complete': verified_complete,
+        'incomplete': not verified_complete,
+        'state': task['state'],
+        'exit_verified': bool(task['exit_verified']),
+    }
+
+
 def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, content_identities=None):
     """Use ledger and host observations; never accept a caller's model identity."""
     source = frozen_refs.resolve(db, root, source_ref)
@@ -78,6 +126,12 @@ def assessment_identity(db, root, source_ref, target_ref, specialist_task_id, co
         artifact = result.get('artifact') or {}
         if not task or task['state'] != 'completed' or not task['exit_verified'] or not source.get('object') or artifact.get('version') != source['object']['version']:
             raise ValidationError('Specialist report does not match a verified completed specialist output')
+        opened_spec, spec_path = frozen_refs.open(db, root, source_ref)
+        if opened_spec['outcome'] != 'resolved' or not spec_path or not spec_path.is_file():
+            raise ValidationError('Specialist review report could not be opened')
+        spec_text, spec_meta = _extract_specialist_report_body(spec_path)
+        if not spec_text or (spec_meta and (spec_meta.get('incomplete') or spec_meta.get('unverified'))):
+            raise ValidationError('Specialist report is empty, incomplete, or unverified')
         association = db.execute('SELECT * FROM associations WHERE session_id=? ORDER BY rowid DESC LIMIT 1', (task['child_session_id'],)).fetchone()
         role, context_mode = 'specialist', task['context_mode']
         assigned_inputs = json.loads(task['inputs'])
@@ -592,10 +646,21 @@ class ReviewStore:
                 if spec_tid and spec_tid != parsed['specialist_task_id']:
                     raise ValidationError('specialist_task_id does not match spec/<task_id> source_ref')
                 spec_tid = parsed['specialist_task_id']
+            spec_check = None
+            if spec_tid is not None:
+                if not isinstance(spec_tid, str) or not spec_tid.strip():
+                    raise ValidationError('specialist_task_id must be a non-empty string')
+                spec_check = _validate_specialist_source(
+                    db, self.root, report, resolved, spec_tid, complete=complete
+                )
             identity = assessment_identity(db, self.root, report, row['target_ref'], spec_tid, content_identities) if review_type else None
             snapshot_payload = {'result': result, 'complete': complete}
             if spec_tid:
                 snapshot_payload['specialist_task_id'] = spec_tid
+            if spec_check and spec_check['incomplete']:
+                snapshot_payload['specialist_incomplete'] = True
+                snapshot_payload['specialist_state'] = spec_check['state']
+                snapshot_payload['specialist_exit_verified'] = spec_check['exit_verified']
             review_event = event(db, row['obligation_id'], 'completed' if complete else 'report_partial', fields['reason'], refs,
                   snapshot_payload, request_id, actor)
             if review_type:
