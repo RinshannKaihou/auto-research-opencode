@@ -1,6 +1,6 @@
 # auto-research-opencode · 自主研究插件（OpenCode V2）
 
-发布版本 v0.2.8（2026-11-14，实验版本）。安装、更新、卸载和常见问题见[仓库根目录的 README](../README.md)；这份文档讲当前插件怎么工作。
+发布版本 v0.2.9（2026-12-03，实验版本）。安装、更新、卸载和常见问题见[仓库根目录的 README](../README.md)；这份文档讲当前插件怎么工作。
 
 这是面向 OpenCode V2（兼容至 2.2.5，含；已在 2.2.5 与更早的 2.0.18 验证，中间版本未逐个复验，其后未测，不绑死某一宿主版本）的研究插件。**它会自动推进研究**：你给出研究目标后，插件驱动模型自己完成规划、派发、执行、综合和收尾。你可以随时插话指导，也可以暂停或停止。
 
@@ -79,7 +79,7 @@ schema16 增量迁移保留历史数据。升级前未提交草案仍可读取�
 - 历史 pending 待审项、open 问题不会一律阻止结项。这些结项要求尚不包含完整的科学审阅，也不会检查是否已逐条审阅所有研究结论。
 - 状态和概览显示登记的最终引用、结果及审阅说明；后续发布的材料不会替换最终引用。历史 `complete` 项目无结项记录时显示“结项记录：未记录；审阅情况未知”。重新开展研究使用 `/research auto [补充指令]` 创建新运行 generation。
 
-`research_checkpoint` 默认写入真实当前工作对象。插件仅从本次请求已收到的完整 context／query／上次写入结果登记基线，再由后端原子比较并追加；后台缓存和 execute.after 不代表模型已经收到结果。原始 head 与可见 checkpoint 分开保存，来源未知的历史项目 checkpoint 仍被隔离。无可信基线时先查询 `research_query(collection="checkpoint")`，在后续请求中使用返回的 base；冲突后重新读、重新综合，不盲目重试旧 state。见下文 R2 写入契约。
+`research_checkpoint` 默认写入真实当前工作对象。插件仅从本次请求已收到的完整 context／query／上次写入结果登记基线，再由后端原子比较并追加；后台缓存和 execute.after 不代表模型已经收到结果。原始 head 与可见 checkpoint 分开保存，来源未知的历史项目 checkpoint 仍被隔离。无可信基线时先查询 `research_query(collection="checkpoint")`，由宿主在后续请求中绑定该次读取的基线；冲突后重新读、重新综合，不盲目重试旧 state。见下文 R2 写入契约。
 
 ## 一句话开始
 
@@ -136,7 +136,7 @@ OpenCode 每结束一轮都会发出一个事件，引擎读取研究记录后�
 
 ## 节点内专家
 
-节点执行会话需要另一个视角时（复核一段分析、核对结果、查阅相关材料），可以调用 `research_delegate` 叫一位**只读专家**，或者用 `research_delegate_batch` 一次叫一批同时运行。
+节点执行会话需要另一个视角时（复核一段分析、核对结果、查阅相关材料），可以调用 `research_delegate` 叫一位**只读专家**，或通过同一工具的 `tasks` 数组并行委派多位专家。
 
 - **怎么运行**：插件新建一个会话，标题形如"X-001 · 专家 · 标签"，发给它一张固定格式的任务单（问题、目的、材料、交付物、完成标准、回报要求）。节点的这次工具调用会一直等到专家交回报告。
 - **报告去哪**：完整报告存进研究记录；节点拿到约 1600 字的预览和完整报告的文件路径，自己判断采不采用。
@@ -204,7 +204,7 @@ OpenCode 每结束一轮都会发出一个事件，引擎读取研究记录后�
 | 工具 | 最小意图与边界 |
 |---|---|
 | `research_record` | 知识种类和 statement；证据、条件及科学关系由模型明确声明 |
-| `research_revise` | 固定 ref、changes、reason、preset；editorial 只改文案，correct_previous 只影响该输入版本，custom 明确填写 change_kind／affected_scope_mode／affected_scope |
+| `research_revise` | 带 @rev 的 ref、changes、reason；修改 statement 默认作为实质更正，明确只改措辞时传 change_kind="reword" |
 | `research_checkpoint` | 通常只填 state；当前请求无已交付基线时先读 checkpoint，再据返回值重新组织 state |
 | `research_dispose` | 指定 change_id／affected_version 的科学处置，不代替审阅报告 |
 | `research_narrow_scope` | 明确缩小未知影响范围，不表示风险解决 |
@@ -216,13 +216,11 @@ OpenCode 每结束一轮都会发出一个事件，引擎读取研究记录后�
   "ref": "knowledge/K-001@2",
   "changes": {"statement": "在已测条件下观察到改善"},
   "reason": "限定表述",
-  "preset": "editorial",
-  "preserve_sources": true,
-  "no_new_evidence": true
+  "change_kind": "reword"
 }
 ```
 
-两个来源标志必须明确提供；一旦改变证据、支撑或 checks，不能借此保留旧验证结果。旧空来源仍为空、unlinked 仍为 unlinked，不从 author 推定执行来源。record／revise 返回实际持久化 field_checks。
+显式仅改措辞时，若证据、依赖、动机和 checks 均未变化，宿主可保留既有执行来源。实质更正应附上支持新结论的 execution_refs。record／revise 返回实际持久化 field_checks。
 
 checkpoint 的 base 绑定 host、session、association、attempt、owner、generation 和插件实例。`checkpoint_base_required` 表示需要重新读取；`checkpoint_conflict` 表示当前原始 head 已变，应重新读并综合。响应提供 next_base，但只有该结果进入后续模型请求，才成为自动写入基线。相同 operation ID 仍返回原响应；不能改 payload 后沿用该 ID。连接旧 Python 包时明确报契约不兼容，更新代码后先执行 `bun run sync:python`。
 
