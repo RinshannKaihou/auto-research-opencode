@@ -156,6 +156,8 @@ class ConclusionStore:
             if not isinstance(fields, dict):
                 raise ValidationError("conclusion fields must be an object")
             evidence = None
+            unresolved_summary = None
+            unresolved_total = 0
             export_to = fields.get('export_to')
             if evidence_contract:
                 if db.execute("SELECT 1 FROM workflow_intents WHERE kind='exploration_work' AND state IN ('pending','waiting_budget') "
@@ -191,6 +193,167 @@ class ConclusionStore:
                 self._conclusion_reference(db, final_ref, final=True)
                 for ref in review['refs']:
                     self._conclusion_reference(db, ref)
+                if db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+                    from .review_lifecycle import extract_challenge_specialist_id, unresolved_challenges
+                    all_challenges = unresolved_challenges(db)
+                    if all_challenges:
+                        parsed_check = frozen_refs.parse(final_ref)
+                        pub_id = parsed_check.get('publication_id')
+                        item_id = parsed_check.get('item_id')
+                        pub_prefix = f"pub/{pub_id}" if pub_id else None
+                        is_whole_pub = parsed_check.get('form') == 'publication'
+
+                        # Collect exact content identities (file/inline SHA-256 via frozen_refs.content_identity)
+                        # and frozen container objects symmetrically so single-item whole publications, files
+                        # extracted from frozen directories/snapshots, and identical inline items match cleanly.
+                        from .publication_display import DISPLAY_KIND
+
+                        def _ref_identities(ref: str, *, allow_multi_pub: bool):
+                            cids: set[tuple[str, str]] = set()
+                            objs: set[tuple[str, str | None]] = set()
+                            cid = frozen_refs.content_identity(db, self.root, ref)
+                            if cid is not None:
+                                cids.add(cid)
+                            res = frozen_refs.resolve(db, self.root, ref)
+                            if res.get('object'):
+                                objs.add((res['object']['version'], res.get('subpath')))
+                            parsed = frozen_refs.parse(ref)
+                            if parsed.get('form') == 'publication' and parsed.get('publication_id'):
+                                items = list(
+                                    db.execute(
+                                        'SELECT item_id, object_version FROM publication_items '
+                                        'WHERE publication_id=? AND kind<>?',
+                                        (parsed['publication_id'], DISPLAY_KIND),
+                                    )
+                                )
+                                if allow_multi_pub or len(items) == 1:
+                                    for irow in items:
+                                        item_ref = f"pub/{parsed['publication_id']}#{irow['item_id']}"
+                                        icid = frozen_refs.content_identity(db, self.root, item_ref)
+                                        if icid is not None:
+                                            cids.add(icid)
+                                        if irow['object_version'] is not None:
+                                            objs.add((irow['object_version'], None))
+                            return cids, objs
+
+                        final_cids, final_objects = _ref_identities(final_ref, allow_multi_pub=True)
+
+                        def _same_frozen_object(ch_objs: set[tuple[str, str | None]]) -> bool:
+                            for ch_ver, ch_sub in ch_objs:
+                                for f_ver, f_sub in final_objects:
+                                    if ch_ver != f_ver:
+                                        continue
+                                    if not ch_sub or not f_sub:
+                                        return True
+                                    if ch_sub == f_sub or ch_sub.startswith(f_sub + '/') or f_sub.startswith(ch_sub + '/'):
+                                        return True
+                            return False
+
+                        pinned_claims: set[str] = set()
+                        if pub_id:
+                            all_pub_claims = {
+                                f"knowledge/{row['knowledge_id']}@{row['revision']}"
+                                for row in db.execute(
+                                    'SELECT knowledge_id, revision FROM publication_knowledge WHERE publication_id=?',
+                                    (pub_id,),
+                                )
+                            }
+                            if is_whole_pub or not item_id:
+                                pinned_claims = all_pub_claims
+                            else:
+                                all_item_claims: set[str] = set()
+                                final_item_claims: set[str] = set()
+                                for irow in db.execute(
+                                    'SELECT item_id, knowledge_refs FROM publication_items WHERE publication_id=?',
+                                    (pub_id,),
+                                ):
+                                    refs = {
+                                        frozen_refs.canonicalize_ref(ref)
+                                        for ref in json.loads(irow['knowledge_refs'] or '[]')
+                                        if isinstance(ref, str)
+                                    }
+                                    all_item_claims.update(refs)
+                                    if irow['item_id'] == item_id:
+                                        final_item_claims.update(refs)
+                                top_level_claims: set[str] | None = None
+                                pub_row = db.execute(
+                                    'SELECT asserted_at FROM publications WHERE publication_id=?',
+                                    (pub_id,),
+                                ).fetchone()
+                                if pub_row and pub_row['asserted_at']:
+                                    try:
+                                        op_id = json.loads(pub_row['asserted_at']).get('operation_id')
+                                    except (ValueError, AttributeError):
+                                        op_id = None
+                                    if isinstance(op_id, str) and op_id:
+                                        req_row = db.execute(
+                                            'SELECT payload FROM requests WHERE request_id=?',
+                                            (op_id,),
+                                        ).fetchone()
+                                        if req_row and req_row['payload']:
+                                            try:
+                                                raw_top = json.loads(req_row['payload']).get('knowledge_refs')
+                                                if isinstance(raw_top, list):
+                                                    top_level_claims = {
+                                                        frozen_refs.canonicalize_ref(ref)
+                                                        for ref in raw_top
+                                                        if isinstance(ref, str)
+                                                    }
+                                            except (ValueError, AttributeError):
+                                                top_level_claims = None
+                                if top_level_claims is not None:
+                                    pinned_claims = top_level_claims | final_item_claims
+                                else:
+                                    pinned_claims = (all_pub_claims - all_item_claims) | final_item_claims
+
+                        direct_challenges = []
+                        other_challenges = []
+                        for ch in all_challenges:
+                            target = ch['target_ref']
+                            is_direct = (
+                                target == final_ref
+                                or target in pinned_claims
+                                or (pub_prefix is not None and target == pub_prefix)
+                                or (is_whole_pub and pub_prefix is not None and target.startswith(pub_prefix + '#'))
+                            )
+                            if not is_direct and (final_cids or final_objects) and frozen_refs.is_frozen(target):
+                                ch_cids, ch_objs = _ref_identities(target, allow_multi_pub=False)
+                                if (final_cids and ch_cids and (final_cids & ch_cids)) or (
+                                    final_objects and ch_objs and _same_frozen_object(ch_objs)
+                                ):
+                                    is_direct = True
+                            if is_direct:
+                                direct_challenges.append(ch)
+                            else:
+                                other_challenges.append(ch)
+                        if direct_challenges and outcome == 'answered' and status == 'reviewed':
+                            sample = ', '.join(
+                                f"{row['target_ref']} (review_event={row['event_id']})"
+                                for row in direct_challenges[:3]
+                            )
+                            raise ValidationError(
+                                f"Cannot conclude with outcome='answered' and review.status='reviewed' while "
+                                f"unresolved review challenges directly target final_ref ({sample}). "
+                                f"Dispose of each challenge with research_dispose, downgrade review.status='partial' "
+                                f"with limitations, or downgrade outcome='partial' with gaps."
+                            )
+                        ordered_challenges = direct_challenges + other_challenges
+                        unresolved_total = len(ordered_challenges)
+                        unresolved_summary = []
+                        for ch in ordered_challenges[:16]:
+                            ev_refs = json.loads(ch['evidence_refs']) if ch['evidence_refs'] else []
+                            entry = {
+                                'target_ref': ch['target_ref'],
+                                'obligation_id': ch['obligation_id'],
+                                'review_event': ch['event_id'],
+                                'review_ref': ev_refs[0] if ev_refs else None,
+                            }
+                            if ch['reason']:
+                                entry['reason'] = ch['reason'][:180]
+                            spec_id = extract_challenge_specialist_id(ch)
+                            if spec_id:
+                                entry['specialist_task_id'] = spec_id
+                            unresolved_summary.append(entry)
             export_ref = final_ref
             parsed_final = frozen_refs.parse(final_ref)
             if parsed_final.get('form') == 'publication':
@@ -244,6 +407,10 @@ class ConclusionStore:
                            (value['conclusion_id'], evidence['draft_id'], evidence['basis_digest'],
                             json.dumps(evidence, ensure_ascii=False, sort_keys=True)))
                 value['evidence'] = evidence
+            if unresolved_summary:
+                value['unresolved_challenges'] = unresolved_summary
+                if unresolved_total > len(unresolved_summary):
+                    value['unresolved_challenges_total'] = unresolved_total
             attempt = db.execute('SELECT * FROM attempts WHERE association_id=? AND ended_at IS NULL',
                                  (association['association_id'],)).fetchone()
             if attempt:

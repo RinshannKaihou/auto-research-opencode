@@ -129,6 +129,42 @@ def start(store, db, gen, at):
     db.execute('INSERT OR IGNORE INTO runtime_budgets VALUES(?,?,?,?,?)', (gen,json.dumps(limits),at,deadline,at))
 
 
+def _budget_phase(
+    limits,
+    *,
+    expired,
+    reason,
+    remaining_wall_seconds,
+    turns,
+    tokens_observed,
+    cost_observed,
+):
+    """Derive advisory budget phase ('normal' | 'wind_down' | 'exhausted') from existing limits."""
+    if expired or reason is not None:
+        return 'exhausted', ([reason] if reason else ['wall_clock']), 0.0
+    reasons: list[str] = []
+    pcts: list[float] = []
+    max_wall = limits.get('max_wall_seconds')
+    if max_wall and remaining_wall_seconds is not None:
+        pcts.append(max(0.0, min(100.0, round(100.0 * remaining_wall_seconds / max_wall, 1))))
+        reserve_s = min(600, min(max(1, max_wall // 2), max(60, int(0.20 * max_wall))))
+        if remaining_wall_seconds <= reserve_s:
+            reasons.append('wall_clock')
+    for key, used, label in (
+        ('max_tokens', tokens_observed, 'tokens_observed'),
+        ('max_cost', cost_observed, 'cost_observed'),
+        ('max_session_turns', turns, 'session_turns'),
+    ):
+        cap = limits.get(key)
+        if cap and used is not None:
+            rem_pct = max(0.0, min(100.0, round(100.0 * (cap - used) / cap, 1)))
+            pcts.append(rem_pct)
+            if rem_pct <= 20.0:
+                reasons.append(label)
+    min_pct = min(pcts) if pcts else None
+    return ('wind_down' if reasons else 'normal'), reasons, min_pct
+
+
 def view(store, db, host, session):
     row = db.execute('SELECT generation,state FROM workflow_project WHERE id=1').fetchone()
     gen = row['generation'] if row else 0
@@ -172,16 +208,28 @@ def view(store, db, host, session):
         except ValueError:
             remaining_wall_seconds = None
     expired = bool(stored and stored['deadline_at'] and timestamp() >= stored['deadline_at'])
+    tokens_total = sum(tokens) if tokens else None
+    cost_total = sum(costs) if costs else None
     reason = ('wall_clock' if expired else
               'session_turns' if limits.get('max_session_turns') is not None and turns >= limits['max_session_turns'] else
-              'tokens_observed' if tokens and limits.get('max_tokens') is not None and sum(tokens)>=limits['max_tokens'] else
-              'cost_observed' if costs and limits.get('max_cost') is not None and sum(costs)>=limits['max_cost'] else None)
+              'tokens_observed' if tokens_total is not None and limits.get('max_tokens') is not None and tokens_total >= limits['max_tokens'] else
+              'cost_observed' if cost_total is not None and limits.get('max_cost') is not None and cost_total >= limits['max_cost'] else None)
+    phase, wind_down_reasons, remaining_pct = _budget_phase(
+        limits,
+        expired=expired,
+        reason=reason,
+        remaining_wall_seconds=remaining_wall_seconds,
+        turns=turns,
+        tokens_observed=tokens_total,
+        cost_observed=cost_total,
+    )
     return {'generation':gen,'scope_owner':scope_owner,'limits':limits,'turns':turns,'total_nodes':nodes,
             'turns_accounting':'reserved autonomous requests; uncertain dispatch is not refunded',
             'unconfirmed_reservations':unconfirmed,
             'deadline_at':stored['deadline_at'] if stored else None, 'remaining_wall_seconds':remaining_wall_seconds,
             'expired':expired,'reason':reason,
-            'tokens_observed':sum(tokens) if tokens else None,'cost_observed':sum(costs) if costs else None,
+            'phase':phase,'wind_down_reasons':wind_down_reasons,'remaining_pct':remaining_pct,
+            'tokens_observed':tokens_total,'cost_observed':cost_total,
             'usage_breakdown':{
                 'input_uncached':input_uncached,'output_gen':output_gen,
                 'cache_read':cache_read,'cache_write':cache_write,

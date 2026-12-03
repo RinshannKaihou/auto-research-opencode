@@ -99,33 +99,36 @@ STATUSES = {"proposed", "working", "disputed", "superseded", "retracted"}
 # default (None) keeps the DSH wording byte for byte.
 CONTEXT_PROFILES = {None, "opencode-manual", "opencode-auto"}
 OPENCODE_AUTO_MAIN_COORDINATION = (
-    "You coordinate this research project autonomously; the research engine keeps you working "
-    "turn after turn. Each turn read the project state and act. Propose bounded nodes with "
-    "research_propose (question, plan, acceptance criteria, typed predecessors), dispatch ready "
-    "nodes with research_dispatch, and call research_wait for your dispatched tasks when nothing "
-    "else is useful. Full experiments belong to node executors, not to you. When node results "
-    "arrive, synthesize them: record project-level knowledge with evidence, revise or retract "
-    "earlier conclusions, and propose follow-up nodes where evidence is missing. When adopting "
-    "materials for current synthesis, use research_review_scope with exact refs and reason; "
-    "[] explicitly clears the scope. This does not need a checkpoint. "
-    "Read review_obligations and link exact reports using research_relate label=reviews; review "
-    "task completion does not resolve scientific risk. "
+    "You coordinate this research project autonomously; the engine keeps you working turn "
+    "after turn. Each turn read project state and act. Before opening new branches, check "
+    "whether frozen evidence already answers the goal or only needs targeted fixes. Propose "
+    "bounded nodes with research_propose (question, plan, acceptance criteria, typed "
+    "predecessors), dispatch with research_dispatch, and call research_wait when waiting on "
+    "active tasks. Full experiments belong to node executors. Synthesize arriving results: "
+    "record sourced knowledge, revise or retract superseded claims, and target remaining gaps. "
+    "Use research_review_scope with exact refs and reason when adopting materials ([] clears "
+    "it; no checkpoint needed). Read review_obligations, link reports via research_relate "
+    "label=reviews, and dispose of or explicitly account for review_challenges. When "
+    "budget_snapshot.phase is wind_down, prioritize delivering the best current work and "
+    "dispatch only for critical gaps. "
 )
 OPENCODE_AUTO_MAIN_CONCLUSIONS = {
     "legacy-v1": (
         "When the goal is answered, or further work cannot change the conclusion, publish a final "
-        "report with research_publish (status complete) and call research_conclude with summary, "
-        "final_ref, outcome (answered/partial/unresolved), gaps, and review {status,refs,limitations}. "
-        "Review is self-declared coverage, not a correctness certificate; unreviewed/partial needs "
-        "limitations; partial/reviewed needs frozen review refs. Partial/unresolved outcomes need gaps. "
+        "report with research_publish (status complete; set is_deliverable=true to designate the "
+        "project deliverable and optional export_to to write a target file directly without recopying) "
+        "and call research_conclude with summary, final_ref, outcome (answered/partial/unresolved), "
+        "gaps, review {status,refs,limitations}, and optional export_to. Review declares coverage, "
+        "not correctness: unreviewed/partial needs limitations; partial/reviewed needs frozen review "
+        "refs; partial/unresolved needs gaps. "
     ),
     "evidence-v1": (
         "When the goal is answered, or further work cannot change the conclusion, call "
         "research_prepare_conclusion with a current evidence snapshot; read every page of the "
-        "returned draft in the same model request, publish the draft's bound final report with "
-        "research_publish (status complete), then call research_conclude with summary, final_ref "
-        "and draft_id after the complete draft was delivered in that request. Outcome and review "
-        "are derived from the prepared draft, not declared separately at conclude time. "
+        "returned draft in the same model request, publish the bound final report with "
+        "research_publish (status complete; optional is_deliverable=true), then call "
+        "research_conclude with summary, final_ref, draft_id, and optional export_to (to write "
+        "a target file atomically without recopying). Outcome and review come from the draft. "
     ),
 }
 OPENCODE_AUTO_MAIN_EXPLORATION = {
@@ -167,22 +170,21 @@ def _main_role_text(config):
 OPENCODE_AUTO_ROLES = {
     "main": _main_role_text({}),
     "node_core": (
-        "You execute one research node for the coordinator. Work inside the workspace directory "
-        "given in your task message and keep inputs unchanged. Plan briefly, run the experiments or "
-        "analysis, and keep the node checkpoint current with research_checkpoint. "
-        "Publish results with research_publish, attaching the report and data files; record "
-        "observations and claims with research_record including evidence_refs to your publication; "
-        "use research_consume only for adoption not already expressed by evidence/dependency citations. When an independent check or a second view "
-        "would help, such as auditing an analysis or reading related material, delegate a bounded "
-        "read-only specialist with research_delegate, or several at once with "
-        "research_delegate_batch; the call returns its report, which you judge on its evidence. "
-        "Use context_mode blind with published file inputs when the reviewer must not see your "
-        "reasoning or conclusions. When the node question is answered, or you "
-        "are blocked, call research_finish with state finished or stopped. Publish new evidence, "
-        "limits and suggested next steps before finishing. For normal completion with no extra "
-        "information, copy the last complete publication summary verbatim into research_finish.summary; "
-        "a different summary remains valid and is treated as new information. Do not dispatch nodes. Messages starting with 【Research "
-        "自动推进】 come from the research engine; other user messages are guidance: follow them."
+        "You execute one research node for the coordinator inside the task workspace directory; keep "
+        "inputs unchanged. Plan briefly, run the experiments or analysis, and update checkpoints with "
+        "research_checkpoint. Publish reports and data with research_publish; record observations and "
+        "claims with research_record citing your publication; use research_consume only for adoptions "
+        "not already cited. For an independent check, inspect node_specialists first to avoid "
+        "duplicate reviews, then delegate read-only specialists via research_delegate (single task or "
+        "tasks[] batch) with exact refs and questions, judging reports on evidence; use context_mode "
+        "blind with published files when the reviewer must not see your reasoning. If "
+        "budget_snapshot.phase is wind_down, prioritize publishing your best results and calling "
+        "research_finish. When answered or blocked, call research_finish (finished or stopped). "
+        "Publish new evidence, limits and suggested next steps before finishing. For normal completion "
+        "with no extra information, copy the last complete publication summary verbatim into "
+        "research_finish.summary; a different summary remains valid and is treated as new information. "
+        "Do not dispatch nodes. Messages starting with 【Research 自动推进】 come from the engine; "
+        "other user messages are guidance: follow them."
     ),
     "specialist": (
         "You are a read-only specialist working for one research node. Answer only the assigned "
@@ -2080,12 +2082,34 @@ class MemoryStore:
             ("recent_node_notes", list(reversed(notes))),
         ]
         budget_snapshot = None
-        if coordinator and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
-            budget = self.runtime_budget_summary(db)
+        is_node_core = bool(session and session["role"] == "node_core")
+        if (coordinator or is_node_core) and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+            if is_node_core and not session["detached"]:
+                from .runtime_budget import view as budget_view
+                budget = {'available': True, **budget_view(self, db, host_id, session_id)}
+            else:
+                budget = self.runtime_budget_summary(db)
             if budget.get('available'):
                 ub = budget.get('usage_breakdown') or {}
                 total_in = int(ub.get('input_uncached') or 0) + int(ub.get('cache_read') or 0)
-                if total_in > 0 or int(ub.get('output_gen') or 0) > 0 or budget.get('remaining_wall_seconds') is not None:
+                phase = budget.get('phase') or 'normal'
+                deliverable_ref = None
+                if coordinator:
+                    explicit_ref = project['config'].get('current_deliverable_ref')
+                    explicit_gen = project['config'].get('current_deliverable_generation')
+                    if (
+                        isinstance(explicit_ref, str)
+                        and explicit_ref.strip()
+                        and (explicit_gen is None or explicit_gen == budget.get('generation'))
+                    ):
+                        deliverable_ref = explicit_ref.strip()
+                if (
+                    total_in > 0
+                    or int(ub.get('output_gen') or 0) > 0
+                    or budget.get('remaining_wall_seconds') is not None
+                    or phase != 'normal'
+                    or deliverable_ref is not None
+                ):
                     budget_snapshot = {
                         'gen': int(ub.get('output_gen') or 0),
                         'uncached_in': int(ub.get('input_uncached') or 0),
@@ -2094,8 +2118,77 @@ class MemoryStore:
                     }
                     if budget.get('remaining_wall_seconds') is not None:
                         budget_snapshot['remaining_wall_s'] = budget['remaining_wall_seconds']
+                    if phase != 'normal':
+                        budget_snapshot['phase'] = phase
+                        if phase == 'wind_down':
+                            if budget.get('remaining_pct') is not None:
+                                budget_snapshot['remaining_pct'] = budget['remaining_pct']
+                            if budget.get('wind_down_reasons'):
+                                budget_snapshot['wind_down_reasons'] = budget['wind_down_reasons']
+                    if deliverable_ref is not None:
+                        budget_snapshot['deliverable_ref'] = deliverable_ref
         if budget_snapshot is not None:
             blocks.append(('budget_snapshot', budget_snapshot))
+        node_specialists = None
+        if is_node_core and node_id and db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+            spec_rows = list(
+                db.execute(
+                    "SELECT task_id, label, context_mode, state, inputs, parent_session_id, result FROM specialist_tasks "
+                    "WHERE node_id=? AND state IN ('completed','incomplete','failed','cancelled') "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 6",
+                    (node_id,),
+                )
+            )
+            if spec_rows:
+                entries = []
+                for srow in spec_rows:
+                    try:
+                        raw_inputs = json.loads(srow["inputs"] or "[]")
+                    except ValueError:
+                        raw_inputs = []
+                    try:
+                        result_obj = json.loads(srow["result"] or "{}")
+                    except ValueError:
+                        result_obj = {}
+                    has_artifact = bool(isinstance(result_obj, dict) and result_obj.get("artifact"))
+                    can_read = has_artifact and srow["parent_session_id"] == session_id
+                    cleaned_inputs = [str(item).strip() for item in raw_inputs if str(item).strip()]
+                    kept_inputs: list[str] = []
+                    inputs_used = 0
+                    for item_str in cleaned_inputs:
+                        if len(kept_inputs) >= 3:
+                            break
+                        if kept_inputs and inputs_used + len(item_str) > 240:
+                            break
+                        if not kept_inputs and len(item_str) > 320:
+                            break
+                        kept_inputs.append(item_str)
+                        inputs_used += len(item_str)
+                    entry = (
+                        {"ref": f"spec/{srow['task_id']}"}
+                        if can_read
+                        else {
+                            "task_id": srow["task_id"],
+                            "report": "parent_only" if has_artifact else "none",
+                        }
+                    )
+                    entry.update(
+                        {
+                            "label": (srow["label"] or "")[:64],
+                            "mode": srow["context_mode"] or "research",
+                            "state": srow["state"],
+                            "inputs": kept_inputs,
+                        }
+                    )
+                    if len(cleaned_inputs) > len(kept_inputs):
+                        entry["inputs_omitted"] = len(cleaned_inputs) - len(kept_inputs)
+                    if entries and len(_encoded(entries + [entry])) > 800:
+                        break
+                    entries.append(entry)
+                if entries:
+                    node_specialists = entries
+        if node_specialists is not None:
+            blocks.append(("node_specialists", node_specialists))
         if policy == "memory-r1-v1":
             from .context_policy import render_context
             if decision_refs is not None and not isinstance(decision_refs, list):
@@ -2164,7 +2257,13 @@ class MemoryStore:
             challenge_reserve = min(challenge_reserve, max(0, max_chars - 240))
         reserve_active = challenge_reserve > 0
         checkpoint_blocks=[(name,value) for name,value in blocks if name in {'checkpoint_recovery','checkpoint'}]
-        blocks=[(name,value) for name,value in blocks if name not in {'checkpoint_recovery','checkpoint'}]
+        priority_volatile=[(name,value) for name,value in blocks if name in {'budget_snapshot','node_specialists'}]
+        blocks=[(name,value) for name,value in blocks if name not in {'checkpoint_recovery','checkpoint','budget_snapshot','node_specialists'}]
+        # Keep budget_snapshot and node_specialists right after project_runtime (still volatile tail,
+        # zero cache-prefix mutation) so long nodes at the 12k char cap never silently drop wind_down
+        # signals or ended-specialist history behind knowledge/checkpoint/notes prose.
+        runtime_pos=next((i + 1 for i,(name,_) in enumerate(blocks) if name=='project_runtime'), len(blocks))
+        blocks[runtime_pos:runtime_pos]=priority_volatile
         position=next(i for i,(name,_) in enumerate(blocks) if name=='knowledge')
         blocks[position:position]=checkpoint_blocks
         for name, value in blocks:
@@ -2203,11 +2302,25 @@ class MemoryStore:
                     "frozen_context": 1600,
                     "checkpoint": CHECKPOINT_CONTEXT_CHARS,
                     "review_challenges": 1600,
+                    "budget_snapshot": 400,
+                    "node_specialists": 850 if max_chars >= 6000 else min(850, max(320, max_chars // 10)),
                 }.get(name, 1000),
             )
             if allowance < 100:
                 omitted.append(name)
                 continue
+            if name == "node_specialists" and isinstance(value, list) and len(_encoded(value)) > allowance:
+                shrunk = []
+                for entry in value:
+                    if shrunk and len(_encoded(shrunk + [entry])) > allowance:
+                        break
+                    if not shrunk and len(_encoded([entry])) > allowance:
+                        break
+                    shrunk.append(entry)
+                if not shrunk:
+                    omitted.append(name)
+                    continue
+                value = shrunk
             if name == "knowledge" and coordinator:
                 groups = {}
                 for label, share in (

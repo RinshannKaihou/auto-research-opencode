@@ -724,6 +724,18 @@ def render_context(store, db, blocks, node_id, max_chars, *, decision_refs=None,
             views[key]=block_map[key]
             if len(body())>max_chars:
                 del views[key]
+    # Keep compact ended-specialist history ahead of optional background prose so long
+    # nodes at the default 12k char cap do not lose duplicate-delegation memory; shrink
+    # gracefully to the most recent entries when space is tight.
+    if block_map.get('node_specialists'):
+        entries = list(block_map['node_specialists'])
+        while entries:
+            views['node_specialists'] = entries
+            if len(body()) <= max_chars:
+                break
+            entries = entries[:-1]
+        if not entries:
+            views.pop('node_specialists', None)
     # Risk identities and checkpoint recovery have first claim on the space;
     # exploration samples/rules/meta use only what remains after them.
     if exploration_details is not None:
@@ -786,7 +798,7 @@ def render_context(store, db, blocks, node_id, max_chars, *, decision_refs=None,
             value['truncated_fields'] for value in views[name]['items'])
         views[name]['expand_required'] = not views[name]['details_complete']
     for key in ('questions', 'conclusion', 'frozen_context', 'specialist_task', 'method_guidance', 'recent_node_notes'):
-        if block_map[key] is not None:
+        if block_map.get(key) is not None:
             views[key] = block_map[key]
             if len(body()) > max_chars:
                 del views[key]
