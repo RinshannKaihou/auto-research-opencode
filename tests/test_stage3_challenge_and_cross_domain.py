@@ -939,6 +939,78 @@ def test_pr49_republished_identical_bytes_blocked_sibling_appendix_allowed_and_d
     assert res_c["unresolved_challenges"][0]["target_ref"] == tref
 
 
+def test_pr49_round2_overlapping_top_level_claims_and_symmetric_content_identities(tmp_path: Path):
+    # 1) Top-level publication knowledge_refs MUST still constrain final_ref even when a sibling appendix
+    #    also lists the exact same claim in its own item.knowledge_refs.
+    root_o, svc_o = _setup_project(tmp_path / "overlap", "Preserve top-level claim when repeated in appendix")
+    (root_o / "src.md").write_text("Raw measurement.\n", encoding="utf-8")
+    (root_o / "main.md").write_text("Main paper.\n", encoding="utf-8")
+    (root_o / "app.md").write_text("Appendix details.\n", encoding="utf-8")
+    (root_o / "cnt.md").write_text("Counterexample.\n", encoding="utf-8")
+    (root_o / "chk.md").write_text("Layout ok.\n", encoding="utf-8")
+    p_src = _call(svc_o, "ses_main", "publish", "p-src", status="complete", summary="src", gaps=[], items=[{"item_id": "src", "kind": "report", "source_path": "src.md"}])
+    k_top = _call(svc_o, "ses_main", "memory_write", "k-top", action="record", fields={"kind": "claim", "statement": "Increase by 42%", "visibility": "project", "evidence_refs": [f"pub/{p_src['publication_id']}#src"]})["ref"]
+    p_bun = _call(
+        svc_o, "ses_main", "publish", "p-bun", status="complete", summary="Bundle", gaps=[],
+        knowledge_refs=[k_top],
+        items=[
+            {"item_id": "main", "kind": "report", "source_path": "main.md"},
+            {"item_id": "app", "kind": "report", "source_path": "app.md", "knowledge_refs": [k_top]},
+        ],
+    )
+    p_rev = _call(svc_o, "ses_main", "publish", "p-rev", status="complete", summary="Reviews", gaps=[], items=[{"item_id": "cnt", "kind": "report", "source_path": "cnt.md"}, {"item_id": "chk", "kind": "report", "source_path": "chk.md"}])
+    _call(svc_o, "ses_main", "review_scope_set", "sc-o", refs=[k_top], reason="Audit claim")
+    ob_o = next(o["obligation_id"] for o in _call(svc_o, "ses_main", "query", "qo", collection="review_obligations")["items"] if o["target_ref"] == k_top)
+    _call(svc_o, "ses_main", "relate", "rel-o", contract_version="r2-v2", source_ref=f"pub/{p_rev['publication_id']}#cnt", target_ref=k_top, label="reviews", note="Counterexample", obligation_id=ob_o, result="challenges", complete=True)
+    err_o = _call_error(
+        svc_o, "ses_main", "conclude", "conc-o",
+        fields={"final_ref": f"pub/{p_bun['publication_id']}#main", "summary": "Verified", "outcome": "answered", "gaps": [], "review": {"status": "reviewed", "refs": [f"pub/{p_rev['publication_id']}#chk"], "limitations": []}},
+    )
+    assert "unresolved review challenges" in err_o["message"].lower()
+
+    # 2) Symmetric single-item whole publication, directory-subpath file, snapshot file, and inline-repeat challenges.
+    for mode in ("whole_pub", "dir_to_file", "snapshot_dir", "inline_repeat"):
+        root_m, svc_m = _setup_project(tmp_path / mode, f"Match content identity for {mode}")
+        body = "Exact challenged body.\n"
+        (root_m / "draft.md").write_text(body, encoding="utf-8")
+        (root_m / "copy.md").write_text(body, encoding="utf-8")
+        (root_m / "rev.md").write_text("Counterexample.\n", encoding="utf-8")
+        p_rev_m = _call(svc_m, "ses_main", "publish", "pr", status="complete", summary="rev", gaps=[], items=[{"item_id": "rev", "kind": "report", "source_path": "rev.md"}])
+        rev_ref_m = f"pub/{p_rev_m['publication_id']}#rev"
+        if mode == "whole_pub":
+            p_src_m = _call(svc_m, "ses_main", "publish", "ps", status="complete", summary="src", gaps=[], items=[{"item_id": "draft", "kind": "report", "source_path": "draft.md"}])
+            p_fin_m = _call(svc_m, "ses_main", "publish", "pf", status="complete", summary="fin", gaps=[], items=[{"item_id": "copy", "kind": "report", "source_path": "copy.md"}])
+            challenged_m = f"pub/{p_src_m['publication_id']}"
+            final_m = f"pub/{p_fin_m['publication_id']}#copy"
+        elif mode == "dir_to_file":
+            (root_m / "bundle").mkdir()
+            (root_m / "bundle" / "copy.md").write_text(body, encoding="utf-8")
+            p_box = _call(svc_m, "ses_main", "publish", "pb", status="complete", summary="box", gaps=[], items=[{"item_id": "files", "kind": "report", "source_path": "bundle"}])
+            p_fin_m = _call(svc_m, "ses_main", "publish", "pf", status="complete", summary="fin", gaps=[], items=[{"item_id": "copy", "kind": "report", "source_path": "copy.md"}])
+            challenged_m = f"pub/{p_box['publication_id']}#files/copy.md"
+            final_m = f"pub/{p_fin_m['publication_id']}#copy"
+        elif mode == "snapshot_dir":
+            (root_m / "bundle").mkdir()
+            (root_m / "bundle" / "copy.md").write_text(body, encoding="utf-8")
+            snap_m = _call(svc_m, "ses_main", "snapshot", "sn", paths=["bundle"])
+            p_fin_m = _call(svc_m, "ses_main", "publish", "pf", status="complete", summary="fin", gaps=[], items=[{"item_id": "copy", "kind": "report", "source_path": "copy.md"}])
+            challenged_m = f"{snap_m['snapshot_id']}#bundle/copy.md"
+            final_m = f"pub/{p_fin_m['publication_id']}#copy"
+        else:
+            p_in1 = _call(svc_m, "ses_main", "publish", "pi1", status="complete", summary="i1", gaps=[], items=[{"item_id": "a", "kind": "report", "content": {"summary": "same exact claim"}}])
+            p_in2 = _call(svc_m, "ses_main", "publish", "pi2", status="complete", summary="i2", gaps=[], items=[{"item_id": "b", "kind": "report", "content": {"summary": "same exact claim"}}])
+            challenged_m = f"pub/{p_in1['publication_id']}#a"
+            final_m = f"pub/{p_in2['publication_id']}#b"
+        _call(svc_m, "ses_main", "review_scope_set", "scm", refs=[challenged_m], reason=f"Audit {mode}")
+        ob_m = next(o["obligation_id"] for o in _call(svc_m, "ses_main", "query", "qm", collection="review_obligations")["items"] if o["target_ref"] == challenged_m)
+        _call(svc_m, "ses_main", "relate", "relm", contract_version="r2-v2", source_ref=rev_ref_m, target_ref=challenged_m, label="reviews", note="Counterexample", obligation_id=ob_m, result="challenges", complete=True)
+        err_m = _call_error(
+            svc_m, "ses_main", "conclude", "concm",
+            fields={"final_ref": final_m, "summary": "Verified", "outcome": "answered", "gaps": [], "review": {"status": "reviewed", "refs": [rev_ref_m], "limitations": []}},
+        )
+        assert "unresolved review challenges" in err_m["message"].lower(), f"{mode} was not rejected"
+
+
 def test_pr49_node_specialists_readability_intact_long_refs_and_12k_visibility(tmp_path: Path):
     root, svc = _setup_project(tmp_path, "Specialist handoff readability and 12k visibility", limits={"max_tokens": 1000})
     node, task = _spawn_node(svc, root, "n1", "ses_first", question="Analyze large experimental table", plan="Run analysis")
