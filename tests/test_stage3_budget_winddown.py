@@ -523,6 +523,9 @@ def test_role_instructions_aligned_with_stage2_and_preserve_existing_contracts()
     # Main role text (both contracts) stays compact, domain-neutral, and mentions Stage 2/3 primitives.
     for contract in ("legacy-v1", "evidence-v1"):
         main_text = _main_role_text({"conclusion_contract": contract})
+        assert "no file write/edit tools" in main_text
+        assert "creating or editing deliverable files belong to node executors" in main_text
+        assert "frozen file item" in main_text
         assert "is_deliverable" in main_text
         assert "export_to" in main_text
         assert "wind_down" in main_text
