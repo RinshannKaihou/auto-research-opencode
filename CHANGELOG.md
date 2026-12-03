@@ -1,5 +1,14 @@
 # 版本记录
 
+## v0.2.9 · 2026-12-03
+
+本版覆盖 [#47](https://github.com/RinshannKaihou/auto-research-opencode/pull/47)、[#48](https://github.com/RinshannKaihou/auto-research-opencode/pull/48) 和 [#49](https://github.com/RinshannKaihou/auto-research-opencode/pull/49)，研究账本沿用 schema 16。
+
+- **交付冻结成稿。** 发布时可用 `is_deliverable=true` 指定当前研究代的项目成稿；`research_publish` 和 `research_conclude` 支持 `export_to`，由宿主写入目标并校验 SHA-256。若账本已提交、文件导出失败，回执会返回冻结引用、目标路径和失败原因。
+- **复用专家意见。** 主协调和原委派会话可用 `research_query(ref="spec/<task_id>")` 分页取回报告。节点上下文提供近期专家记录及报告可读状态。默认结项契约会在终稿或其主张仍有直接反例时，拒绝 `answered` 与 `reviewed` 的组合；可处置异议，或在部分结论中记录剩余缺口。
+- **减少重复调用。** 默认模式只展示当前可用的工具参数；`research_delegate` 支持单项或 `tasks` 数组。修改知识时使用带 `@rev` 的引用。宿主绑定 checkpoint 的已读版本，并处理发布的展示字段。
+- **预算与收尾。** 节点和主协调可看到各自适用的预算余量。进入 `wind_down` 时提示优先整理已有结果，仍可对关键缺口定向补证。修复子节点故障后结项受阻、冷恢复时压缩用量的入账顺序，并稳定尾部收尾请求的缓存前缀。超时时记录已指定的成稿和未决异议。
+
 ## v0.2.8 · 2026-11-14
 
 版本字符串自 v0.2.7 更新。下面只记 v0.2.7 之后合进 main 的改动：#45（feat: add autonomous exploration activation and proactive coordinator asking，合并提交 b494a59）。
