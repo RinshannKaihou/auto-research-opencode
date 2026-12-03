@@ -7195,3 +7195,353 @@ test('PR-1 1.2: research specialist assigned spec/<task_id> gets input-N researc
   host.turn.end(spec2)
   await secondPending
 })
+
+describe('coordinator write-boundary loop guardrail', () => {
+  function systemText(request: any): string {
+    return request.system.map((part: any) => part.text ?? '').join('\n')
+  }
+
+  function lastMessageText(request: any): string {
+    const last = request.messages.at(-1)
+    return Array.isArray(last?.content) ? last.content.map((part: any) => part.text ?? '').join('\n') : ''
+  }
+
+  test('soft-warns in tail at step 12 without mutating system/tools, blocks at step 20, and resets on advancing tool', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'Verify coordinator loop guardrail' })
+    host.turn.start('ses_main')
+    await Bun.sleep(40)
+
+    const baseline = modelRequest('ses_main')
+    await host.hooks.get('context')!(baseline)
+    const baselineSystem = systemText(baseline)
+    const baselineTools = structuredClone(baseline.tools)
+    expect(baselineSystem).toContain('no file write/edit tools')
+    expect(lastMessageText(baseline)).not.toContain('Coordinator loop warning')
+
+    // Steps 1..11: completely silent, zero overhead on healthy reads.
+    for (let i = 1; i <= 11; i++) {
+      await host.hooks.get('tool.execute.before')!({
+        tool: 'read',
+        sessionID: 'ses_main',
+        messageID: `msg_r_${i}`,
+        id: `call_r_${i}`,
+        input: { path: 'task.md' },
+      })
+    }
+    const beforeSoft = modelRequest('ses_main')
+    await host.hooks.get('context')!(beforeSoft)
+    expect(lastMessageText(beforeSoft)).not.toContain('Coordinator loop warning')
+
+    // Step 12: crosses soft threshold -> warning appears in tail while system & full tools definitions stay identical.
+    await host.hooks.get('tool.execute.before')!({
+      tool: 'read',
+      sessionID: 'ses_main',
+      messageID: 'msg_r_12',
+      id: 'call_r_12',
+      input: { path: 'task.md' },
+    })
+    const atSoft = modelRequest('ses_main')
+    await host.hooks.get('context')!(atSoft)
+    expect(systemText(atSoft)).toBe(baselineSystem)
+    expect(atSoft.tools).toEqual(baselineTools)
+    expect(lastMessageText(atSoft)).toContain('Coordinator loop warning (12 consecutive')
+    expect(lastMessageText(atSoft)).toContain('no file write/edit tools')
+
+    // Steps 13..19: allowed; step 20: blocked on read/checkpoint/note, while research_query and research_propose remain allowed.
+    for (let i = 13; i <= 19; i++) {
+      await host.hooks.get('tool.execute.before')!({
+        tool: i % 2 === 0 ? 'research_checkpoint' : 'read',
+        sessionID: 'ses_main',
+        messageID: `msg_r_${i}`,
+        id: `call_r_${i}`,
+        input: {},
+      })
+    }
+    await expect(
+      host.hooks.get('tool.execute.before')!({
+        tool: 'read',
+        sessionID: 'ses_main',
+        messageID: 'msg_r_20',
+        id: 'call_r_20',
+        input: { path: 'task.md' },
+      }),
+    ).rejects.toThrow('Coordinator loop guard: blocked after 20 consecutive')
+
+    await expect(
+      host.hooks.get('tool.execute.before')!({
+        tool: 'research_query',
+        sessionID: 'ses_main',
+        messageID: 'msg_q_1',
+        id: 'call_q_1',
+        input: { collection: 'nodes' },
+      }),
+    ).resolves.toBeUndefined()
+
+    // Calling an advancing tool (research_propose) succeeds and resets the streak.
+    await host.call('research_propose', 'ses_main', {
+      question: 'Write deliverable in node',
+      why_now: 'Coordinator cannot write files directly',
+      plan: 'Draft and publish answer',
+      root_reason: 'Root',
+    })
+    const afterAdvance = modelRequest('ses_main')
+    await host.hooks.get('context')!(afterAdvance)
+    expect(lastMessageText(afterAdvance)).not.toContain('Coordinator loop warning')
+    await expect(
+      host.hooks.get('tool.execute.before')!({
+        tool: 'read',
+        sessionID: 'ses_main',
+        messageID: 'msg_after_advance',
+        id: 'call_after_advance',
+        input: { path: 'task.md' },
+      }),
+    ).resolves.toBeUndefined()
+  })
+
+  test('interrupts persistent runaway loop after 4 blocked steps, recovers cleanly on running, pauses after IDLE_LIMIT, and ignores node_core', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'Verify loop interrupt recovery and node_core exemption' })
+
+    // Run 3 consecutive runaway-loop turns on main: turns 1-2 recover with guidance, turn 3 pauses as no_progress.
+    for (let turn = 1; turn <= 3; turn++) {
+      const interruptsBefore = host.interrupted.length
+      host.turn.start('ses_main')
+      await Bun.sleep(40)
+      for (let i = 1; i <= 19; i++) {
+        await host.hooks.get('tool.execute.before')!({
+          tool: 'read',
+          sessionID: 'ses_main',
+          messageID: `t${turn}_msg_${i}`,
+          id: `t${turn}_call_${i}`,
+          input: { path: 'task.md' },
+        })
+      }
+      for (let b = 0; b < 4; b++) {
+        const step = 20 + b
+        await expect(
+          host.hooks.get('tool.execute.before')!({
+            tool: 'read',
+            sessionID: 'ses_main',
+            messageID: `t${turn}_msg_${step}`,
+            id: `t${turn}_call_${step}`,
+            input: { path: 'task.md' },
+          }),
+        ).rejects.toThrow('Coordinator loop guard')
+      }
+      await until(() => host.interrupted.length === interruptsBefore + 1, `loop interrupt fired on turn ${turn}`)
+      host.turn.end('ses_main', 'interrupted')
+
+      if (turn < 3) {
+        await until(
+          () => host.said('ses_main').filter((m) => m.resume && m.text.includes('无 write/edit')).length === turn,
+          `recovery prompt sent after loop turn ${turn}`,
+        )
+        const sessionState = await host.rpc().session({ sessionID: 'ses_main' })
+        expect(sessionState.pauseReason).toBeNull()
+      } else {
+        await until(
+          async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'no_progress',
+          'pauses as no_progress after 3 loop-interrupted turns',
+        )
+      }
+    }
+
+    // Resume, dispatch a node_core, and verify node_core is completely exempt even past 25 consecutive reads.
+    await host.command('auto', 'ses_main', { goal: '' })
+    host.turn.start('ses_main')
+    await Bun.sleep(40)
+    await host.call('research_propose', 'ses_main', {
+      question: 'Node work',
+      why_now: 'Execute',
+      plan: 'Read many files and write deliverable',
+      root_reason: 'Root',
+    })
+    await host.call('research_dispatch', 'ses_main', { node_id: 'X-001' })
+    await until(() => host.created.length === 1, 'node created')
+    const node = host.created[0]!
+    host.turn.start(node)
+    await Bun.sleep(40)
+    for (let i = 1; i <= 25; i++) {
+      await expect(
+        host.hooks.get('tool.execute.before')!({
+          tool: 'read',
+          sessionID: node,
+          messageID: `node_msg_${i}`,
+          id: `node_call_${i}`,
+          input: { path: `file_${i}.py` },
+        }),
+      ).resolves.toBeUndefined()
+    }
+    const nodeReq = modelRequest(node)
+    await host.hooks.get('context')!(nodeReq)
+    expect(lastMessageText(nodeReq)).not.toContain('Coordinator loop warning')
+  })
+
+  test('interrupts post-conclude research_note loop quietly without restarting or pausing completed research', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'Verify post-conclude loop guard' })
+    host.turn.start('ses_main')
+    await Bun.sleep(40)
+    const pub = await host.call('research_publish', 'ses_main', {
+      status: 'complete',
+      summary: 'Final summary',
+      items: [{ item_id: 'report', kind: 'report', content: { text: 'done' } }],
+    })
+    await host.call('research_conclude', 'ses_main', {
+      summary: 'Done',
+      final_ref: `pub/${pub.publication_id}#report`,
+      outcome: 'answered',
+      gaps: [],
+      review: { status: 'unreviewed', refs: [], limitations: ['single run'] },
+    })
+
+    const saidBefore = host.said('ses_main').length
+    const interruptsBefore = host.interrupted.length
+    for (let i = 1; i <= 19; i++) {
+      await host.hooks.get('tool.execute.before')!({
+        tool: 'research_note',
+        sessionID: 'ses_main',
+        messageID: `post_msg_${i}`,
+        id: `post_call_${i}`,
+        input: { body: 'cosmetic edit', kind: 'progress' },
+      })
+    }
+    const postCtx = modelRequest('ses_main')
+    await host.hooks.get('context')!(postCtx)
+    expect(lastMessageText(postCtx)).toContain('research execution is not active')
+    for (let b = 0; b < 4; b++) {
+      const step = 20 + b
+      await expect(
+        host.hooks.get('tool.execute.before')!({
+          tool: 'research_note',
+          sessionID: 'ses_main',
+          messageID: `post_msg_${step}`,
+          id: `post_call_${step}`,
+          input: { body: 'cosmetic edit', kind: 'progress' },
+        }),
+      ).rejects.toThrow('Coordinator loop guard')
+    }
+    await until(() => host.interrupted.length === interruptsBefore + 1, 'post-conclude loop interrupted')
+    host.turn.end('ses_main', 'interrupted')
+    await Bun.sleep(100)
+
+    // Research remains complete; no spurious continuation or native_stop pause message is emitted.
+    const status = await host.command('status', 'ses_main', {})
+    expect(status.state.workflow.run.state).toBe('complete')
+    expect(host.said('ses_main').length).toBe(saidBefore)
+  })
+
+  test('review regressions: retries failed interrupt, never swallows next-turn user interrupt, and cancels stale interrupt after sibling advance', async () => {
+    const host = await load({ placement: 'tail' })
+    await host.command('auto', 'ses_main', { goal: 'Verify loop-guard interrupt edge cases' })
+
+    // 1) Bug 1: if interrupt fails once (or returns { interrupted: false }), the next distinct blocked step retries.
+    let failNextInterrupt = 2
+    const origInterrupt = host.ctx.session.interrupt
+    host.ctx.session.interrupt = async (input: any) => {
+      if (failNextInterrupt === 2) {
+        failNextInterrupt--
+        throw new Error('transient host interrupt failure')
+      }
+      if (failNextInterrupt === 1) {
+        failNextInterrupt--
+        return { interrupted: false }
+      }
+      return origInterrupt(input)
+    }
+
+    host.turn.start('ses_main')
+    await Bun.sleep(40)
+    for (let i = 1; i <= 19; i++) {
+      await host.hooks.get('tool.execute.before')!({
+        tool: 'read', sessionID: 'ses_main', messageID: `r1_${i}`, id: `c1_${i}`, input: { path: 'task.md' },
+      })
+    }
+    for (let b = 0; b < 4; b++) {
+      await expect(
+        host.hooks.get('tool.execute.before')!({
+          tool: 'read', sessionID: 'ses_main', messageID: `r1_${20 + b}`, id: `c1_${20 + b}`, input: { path: 'task.md' },
+        }),
+      ).rejects.toThrow('Coordinator loop guard')
+    }
+    await Bun.sleep(60)
+    expect(host.interrupted.length).toBe(0) // first attempt threw
+
+    // Next distinct blocked step retries and gets { interrupted: false }.
+    await expect(
+      host.hooks.get('tool.execute.before')!({
+        tool: 'read', sessionID: 'ses_main', messageID: 'r1_24', id: 'c1_24', input: { path: 'task.md' },
+      }),
+    ).rejects.toThrow('Coordinator loop guard')
+    await Bun.sleep(60)
+    expect(host.interrupted.length).toBe(0)
+
+    // Next distinct blocked step retries again and succeeds.
+    await expect(
+      host.hooks.get('tool.execute.before')!({
+        tool: 'read', sessionID: 'ses_main', messageID: 'r1_25', id: 'c1_25', input: { path: 'task.md' },
+      }),
+    ).rejects.toThrow('Coordinator loop guard')
+    await until(() => host.interrupted.length === 1, 'retried interrupt succeeded')
+
+    // 2) Bug 2: if execution A ends succeeded before the interrupt lands, a real user interrupt on execution B MUST pause as native_stop.
+    host.turn.end('ses_main', 'succeeded')
+    await until(() => host.said('ses_main').filter((m) => m.resume).length >= 2, 'execution B resumed after A succeeded')
+    host.turn.start('ses_main')
+    await Bun.sleep(40)
+    host.turn.end('ses_main', 'interrupted')
+    await until(
+      async () => (await host.rpc().session({ sessionID: 'ses_main' })).pauseReason === 'native_stop',
+      'user interrupt on next turn paused as native_stop rather than being swallowed',
+    )
+
+    // 3) Bug 3: if a sibling advancing tool clears the loop before ctx.session.interrupt runs, the stale interrupt is cancelled.
+    await host.command('auto', 'ses_main', { goal: '' })
+    host.turn.start('ses_main')
+    await Bun.sleep(40)
+    const interruptsBefore = host.interrupted.length
+    for (let i = 1; i <= 19; i++) {
+      await host.hooks.get('tool.execute.before')!({
+        tool: 'read', sessionID: 'ses_main', messageID: `r3_${i}`, id: `c3_${i}`, input: { path: 'task.md' },
+      })
+    }
+    for (let b = 0; b < 3; b++) {
+      await expect(
+        host.hooks.get('tool.execute.before')!({
+          tool: 'read', sessionID: 'ses_main', messageID: `r3_${20 + b}`, id: `c3_${20 + b}`, input: { path: 'task.md' },
+        }),
+      ).rejects.toThrow('Coordinator loop guard')
+    }
+    // Delay controller_check so sibling research_propose completes during verifyController before ctx.session.interrupt.
+    const origReq = StorageClient.prototype.request
+    let releaseCheck!: () => void
+    const checkGate = new Promise<void>((resolve) => { releaseCheck = resolve })
+    let gated = false
+    StorageClient.prototype.request = function (this: StorageClient, method: string, ...rest: any[]) {
+      if (method === 'controller_check' && !gated) {
+        gated = true
+        return checkGate.then(() => (origReq as any).call(this, method, ...rest))
+      }
+      return (origReq as any).call(this, method, ...rest)
+    } as typeof origReq
+    try {
+      await expect(
+        host.hooks.get('tool.execute.before')!({
+          tool: 'read', sessionID: 'ses_main', messageID: 'r3_23', id: 'c3_23', input: { path: 'task.md' },
+        }),
+      ).rejects.toThrow('Coordinator loop guard')
+      await host.call('research_propose', 'ses_main', {
+        question: 'Sibling advance cancels stale interrupt',
+        why_now: 'Reset loop',
+        plan: 'Proceed',
+        root_reason: 'Root',
+      })
+      releaseCheck()
+      await Bun.sleep(80)
+      expect(host.interrupted.length).toBe(interruptsBefore)
+    } finally {
+      StorageClient.prototype.request = origReq
+    }
+  })
+})

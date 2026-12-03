@@ -104,7 +104,8 @@ OPENCODE_AUTO_MAIN_COORDINATION = (
     "whether frozen evidence already answers the goal or only needs targeted fixes. Propose "
     "bounded nodes with research_propose (question, plan, acceptance criteria, typed "
     "predecessors), dispatch with research_dispatch, and call research_wait when waiting on "
-    "active tasks. Full experiments belong to node executors. Synthesize arriving results: "
+    "active tasks. You have no file write/edit tools: coding, experiments, and creating or "
+    "editing deliverable files belong to node executors. Synthesize arriving results: "
     "record sourced knowledge, revise or retract superseded claims, and target remaining gaps. "
     "Use research_review_scope with exact refs and reason when adopting materials ([] clears "
     "it; no checkpoint needed). Read review_obligations, link reports via research_relate "
@@ -116,7 +117,7 @@ OPENCODE_AUTO_MAIN_CONCLUSIONS = {
     "legacy-v1": (
         "When the goal is answered, or further work cannot change the conclusion, publish a final "
         "report with research_publish (status complete; set is_deliverable=true to designate the "
-        "project deliverable and optional export_to to write a target file directly without recopying) "
+        "deliverable and optional export_to to copy an existing frozen file item to a target path) "
         "and call research_conclude with summary, final_ref, outcome (answered/partial/unresolved), "
         "gaps, review {status,refs,limitations}, and optional export_to. Review declares coverage, "
         "not correctness: unreviewed/partial needs limitations; partial/reviewed needs frozen review "
@@ -127,8 +128,8 @@ OPENCODE_AUTO_MAIN_CONCLUSIONS = {
         "research_prepare_conclusion with a current evidence snapshot; read every page of the "
         "returned draft in the same model request, publish the bound final report with "
         "research_publish (status complete; optional is_deliverable=true), then call "
-        "research_conclude with summary, final_ref, draft_id, and optional export_to (to write "
-        "a target file atomically without recopying). Outcome and review come from the draft. "
+        "research_conclude with summary, final_ref, draft_id, and optional export_to (to copy "
+        "an existing frozen file item atomically). Outcome and review come from the draft. "
     ),
 }
 OPENCODE_AUTO_MAIN_EXPLORATION = {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { realpathSync } from "node:fs"
 import { dirname, relative, resolve } from "node:path"
 import type { ModelRef } from "./engine"
+import type { CoordinatorLoopEntry } from "./coordinator-loop-guard"
 
 /** State shared by successive plugin attachments within one server process. */
 export interface RuntimeState {
@@ -31,6 +32,10 @@ export interface RuntimeState {
   waitFinishes?: Map<string, { execution: string; waiting: string[]; kind?: "wait" | "finish"; step?: string }>
   /** Active finishing-turn tool barrier keyed by sessionID -> executionToken. */
   finishingGuard?: Map<string, string>
+  /** Per-execution non-advancing loop tracker for main coordinator sessions. */
+  coordinatorLoops?: Map<string, CoordinatorLoopEntry>
+  /** Active coordinator loop-guard interrupts keyed by sessionID -> executionToken. */
+  loopInterrupts?: Map<string, string>
   /**
    * One entry per terminal tool call that is still awaiting the service. Each
    * call owns its own object so a failed sibling cannot clear a successful

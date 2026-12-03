@@ -19,6 +19,7 @@ import { Engine, type ModelRef, type SessionHost, type ConclusionInput } from ".
 import { BLIND_SYSTEM, Specialists, SPECIALIST_STALL_MS, SPECIALIST_TIMEOUT_MS, STOP_GRACE_MS, SUMMARY_GRACE_MS, specialistGraceForTest, specialistProgressEvent, type SpecialistTask } from "./src/specialists"
 import { TOOLS, keepsTool, narrowModeTools, type ToolDefinition } from "./src/tools"
 import { COORDINATOR_NATIVE_READS, controlInstructions } from "./src/coordinator-boundary"
+import { CoordinatorLoopGuard } from "./src/coordinator-loop-guard"
 import { STALE_CONTEXT_MARKER, markHistoryCacheBoundary, researchStateMessage, splitResearchContext } from "./src/context-placement"
 import { parameters, validateArgs } from "./src/schema"
 import { USAGE, runtimeBudgetSummary } from "./src/format"
@@ -87,6 +88,7 @@ export default Plugin.define({
       lifecycle.state.terminalCalls ??= new Map()
     const finishingGuard: Map<string, string> =
       lifecycle.state.finishingGuard ??= new Map()
+    const loopGuard = new CoordinatorLoopGuard(lifecycle.state.coordinatorLoops ??= new Map())
     const queuedGuidance: Map<string, { id: string; text: string; execution?: string; delivered?: boolean }[]> =
       lifecycle.state.queuedGuidance ??= new Map()
     let queuedEvents = 0
@@ -269,6 +271,8 @@ export default Plugin.define({
         nativeObservations.forget(session)
         lifecycle.state.waitFinishes?.delete(session)
         finishingGuard.delete(session)
+        loopGuard.clear(session)
+        lifecycle.state.loopInterrupts?.delete(session)
         terminalCalls.delete(session)
         queuedGuidance.delete(session)
         for(const key of externalStarts.keys())if(key.startsWith(session+':'))externalStarts.delete(key)
@@ -393,10 +397,12 @@ export default Plugin.define({
               session_id:sessionID,error_code:error.code ?? 'storage_unavailable'})
           })
       },
-      interrupt: async (sessionID) => {
+      interrupt: async (sessionID, stillValid) => {
         requireCurrent()
         await verifyController(sessionID, true)
-        await ctx.session.interrupt({ sessionID })
+        if (stillValid && !stillValid()) return false
+        const result = await ctx.session.interrupt({ sessionID }) as { interrupted?: boolean } | void
+        return result?.interrupted !== false
       },
       wait: async (sessionID) => {
         requireCurrent()
@@ -501,6 +507,51 @@ export default Plugin.define({
           : '研究角色尚未登记或无法识别；只能读取已有材料，请先核对会话身份。'
         throw new ToolError({ message,
           metadata: { code: 'research_role_violation', role: role ?? 'unknown', retryable: false, allow_fallback: false } })
+      }
+      if (role === "main") {
+        const execution = engine.executionToken(request.sessionID)
+        const decision = loopGuard.beforeTool(
+          request.sessionID,
+          execution,
+          request.tool,
+          typeof request.messageID === "string" ? request.messageID : undefined,
+          typeof request.id === "string" ? request.id : undefined,
+        )
+        if (decision.action === "allow" && decision.crossedSoft) {
+          observations.append(root, {
+            phase: "coordinator_loop_guard",
+            action: "soft_warn",
+            session_id: request.sessionID,
+            tool: request.tool,
+            streak: decision.streak,
+          })
+        } else if (decision.action === "block" || decision.action === "interrupt") {
+          observations.append(root, {
+            phase: "coordinator_loop_guard",
+            action: decision.action,
+            session_id: request.sessionID,
+            tool: request.tool,
+            streak: decision.streak,
+            blocked_steps: decision.blockedSteps,
+          })
+          if (decision.action === "interrupt" && execution !== undefined) {
+            void engine
+              .interruptCoordinatorLoop(request.sessionID, execution, () =>
+                loopGuard.isBlocked(request.sessionID, execution),
+              )
+              .finally(() => loopGuard.clearInterruptInFlight(request.sessionID, execution))
+          }
+          throw new ToolError({
+            message: loopGuard.blockMessage(decision.streak),
+            metadata: {
+              code: "research_coordinator_loop_guard",
+              streak: decision.streak,
+              blocked_steps: decision.blockedSteps,
+              retryable: false,
+              allow_fallback: false,
+            },
+          })
+        }
       }
       if (role === 'node_core') await waitEvents(request.sessionID)
       if (role === 'node_core' && !COORDINATOR_NATIVE_READS.has(request.tool) && request.tool !== 'research_query' &&
@@ -801,7 +852,11 @@ export default Plugin.define({
             const execute = async () => {
               const args = validateArgs(input, tool.parameters)
               await research.ensureContract()
+              const callExecution = engine.executionToken(call.sessionID)
               const value = await runTool(tool, call, args)
+              if (research.roleOf(call.sessionID) === "main") {
+                loopGuard.recordAdvancing(call.sessionID, callExecution, tool.name)
+              }
               const applied = typeof value==='object' && value!==null && 'applied' in value ? value.applied as Record<string,any> : undefined
               if (root && research.inScope(root)) observations.append(root,{phase:'expansion',invocation_id,
                 applied_fields:applied && ['editorial','correct_previous'].includes(applied.preset)
@@ -1107,6 +1162,13 @@ export default Plugin.define({
           if (tailMode) tail.push(warning)
           else request.system.push({type:'text',text:warning})
         }
+        const loopWarning = role === "main" && !finishing
+          ? loopGuard.warningFor(request.sessionID, executionAtStart, needsResearchTools)
+          : null
+        if (loopWarning) {
+          if (tailMode) tail.push(loopWarning)
+          else request.system.push({ type: "text", text: loopWarning })
+        }
         if (degraded) {
           request.system.push({ type: 'text', text:
             'Research control or the accepted terminal action changed while this request was being prepared. ' +
@@ -1303,7 +1365,10 @@ export default Plugin.define({
         // Only a terminal event this handler actually processed may confirm
         // that the marked execution ended. Replayed duplicates and no-op ends
         // leave a newer execution's marker untouched.
-        if (handled && engine.executionToken(sessionID) === ending) clearTurnFinish(sessionID, ending)
+        if (handled && engine.executionToken(sessionID) === ending) {
+          clearTurnFinish(sessionID, ending)
+          loopGuard.clear(sessionID, ending)
+        }
       }
       nativeObservations.event(event)
     }

@@ -40,7 +40,7 @@ export interface SessionHost {
   switchModel(sessionID: string, model: ModelRef): Promise<void>
   /** Adds a message the model reads as user text; `label` is what the TUI shows. */
   synthetic(sessionID: string, text: string, label: string, resume: boolean, messageID?: string, wakeIntentID?: string, launchIntentID?: string, specialistLaunchID?: string): Promise<void>
-  interrupt(sessionID: string): Promise<void>
+  interrupt(sessionID: string, stillValid?: () => boolean): Promise<void | boolean>
   /** Resolves once the session is idle again, however its turn ended. */
   wait(sessionID: string): Promise<void>
   /** True when the session is in a turn. Absent means the caller cannot tell. */
@@ -65,6 +65,8 @@ export type Outcome = "succeeded" | "failed" | "interrupted"
 
 export const PREFIX = "【Research 自动推进】"
 const IDLE_LIMIT = 3
+const LOOP_RECOVERY_REASON =
+  "上一轮因连续只读/记录而未推进研究被中断。注意：主协调会话没有文件写/改工具（无 write/edit）；如需新建、合并或修改交付文件，请先用 research_propose + research_dispatch 派发节点执行会话完成，或用 research_publish/research_conclude 的 export_to 导出已有冻结文件项。"
 const ACTIVE_TASK = new Set(["starting", "running", "stopping", "unverified"])
 const LIVE_TASK = new Set(["queued", ...ACTIVE_TASK, "waiting"])
 /** Node reports that end a wait; a publication or pause notice is delivered without waking. */
@@ -142,6 +144,7 @@ export class Engine {
   private models: Map<string, ModelRef>
   private shellInboxes: NonNullable<RuntimeState['shellInboxes']>
   private shellWake: NonNullable<RuntimeState['shellWake']>
+  private loopInterrupts: NonNullable<RuntimeState['loopInterrupts']>
   private pendingScheduleOnEnd = new Set<string>()
 
   constructor(
@@ -166,6 +169,7 @@ export class Engine {
       if (!item.execution) item.eligibleAt ??= item.createdAt
     }
     this.shellWake = runtime.shellWake ??= new Map()
+    this.loopInterrupts = runtime.loopInterrupts ??= new Map()
   }
 
   private serial<T>(root: string, work: () => Promise<T>): Promise<T> {
@@ -254,6 +258,7 @@ export class Engine {
     else this.inferredStart.delete(sessionID)
     const execution = randomUUID()
     this.turns.set(sessionID, execution)
+    this.loopInterrupts.delete(sessionID)
     this.startedAt.set(sessionID, Date.now())
     this.wrote.set(sessionID, false)
     this.pendingStarts.set(sessionID, { execution, eventID, eventSeq, ambiguous })
@@ -492,7 +497,33 @@ export class Engine {
   }
 
   expectInterrupt(sessionID:string): void {
+    this.loopInterrupts.delete(sessionID)
     if (this.busy.has(sessionID)) this.ours.add(sessionID)
+  }
+
+  /** Interrupt a runaway main-coordinator read/note/checkpoint loop cleanly so afterTurn handles recovery. */
+  async interruptCoordinatorLoop(
+    sessionID: string,
+    execution: string,
+    shouldInterrupt: () => boolean,
+  ): Promise<boolean> {
+    if (!this.current() || !this.drives(sessionID) || this.research.roleOf(sessionID) !== "main") return false
+    if (this.turns.get(sessionID) !== execution || !shouldInterrupt()) return false
+    this.loopInterrupts.set(sessionID, execution)
+    try {
+      const ok = await this.host.interrupt(
+        sessionID,
+        () => this.current() && this.turns.get(sessionID) === execution && shouldInterrupt(),
+      )
+      if (ok === false) {
+        if (this.loopInterrupts.get(sessionID) === execution) this.loopInterrupts.delete(sessionID)
+        return false
+      }
+      return true
+    } catch {
+      if (this.loopInterrupts.get(sessionID) === execution) this.loopInterrupts.delete(sessionID)
+      return false
+    }
   }
 
   ended(sessionID: string, outcome: Outcome, eventID?:string, eventSeq?: number): Promise<boolean> {
@@ -554,10 +585,14 @@ export class Engine {
       await this.pauseSession(sessionID, 'fault', '执行退出待核实；请检查外部进程并使用 /research recover task。')
       return
     }
+    const loopInterrupted = outcome === "interrupted" && !!execution && this.loopInterrupts.get(sessionID) === execution
+    if (execution && this.loopInterrupts.get(sessionID) === execution) this.loopInterrupts.delete(sessionID)
     if (outcome === "interrupted") {
       if (this.ours.delete(sessionID)) return
-      await this.pauseSession(sessionID, "native_stop", "你中断了这一轮，本会话的自动推进已暂停；用 /research auto 继续。")
-      return
+      if (!loopInterrupted) {
+        await this.pauseSession(sessionID, "native_stop", "你中断了这一轮，本会话的自动推进已暂停；用 /research auto 继续。")
+        return
+      }
     }
     const state = await this.state(sessionID)
     const row = state.workflow?.session
@@ -633,7 +668,7 @@ export class Engine {
       this.research.notifyChanged(root)
       return
     }
-    await this.continueSession(sessionID, state)
+    await this.continueSession(sessionID, state, loopInterrupted ? LOOP_RECOVERY_REASON : "")
   }
 
   private runningTasks(state: any, sessionID: string): string[] {
@@ -1628,6 +1663,7 @@ export class Engine {
         const current = await this.state(member).catch(() => null)
         const active = stoppingTasks.some((item: any) => item.session_id === member && item.state === 'unverified')
         if (this.busy.has(member) || active || this.runtime.pendingEnds.has(member) || this.pendingStarts.has(member)) {
+          this.loopInterrupts.delete(member)
           this.ours.add(member)
           await this.host.interrupt(member).catch(() => { this.ours.delete(member); interruptFailures.push(member) })
         }
