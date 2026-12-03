@@ -1,5 +1,12 @@
 # 版本记录
 
+## v0.2.10 · 2026-12-03
+
+本版覆盖 [#51](https://github.com/RinshannKaihou/auto-research-opencode/pull/51)，研究账本沿用 schema 16。
+
+- **明确主协调无写权限边界。** 在自主模式主协调角色指令中写明主协调没有文件写／改工具（创建、合并或修改交付文件由节点执行会话完成），并写明 `export_to` 仅复制已冻结文件项，避免模型反复尝试直接写文件。
+- **主协调执行内无进展循环兜底。** 插件按单次 execution 与 `messageID` 追踪主协调连续非推进步数（`read`／`glob`／`grep`／`research_checkpoint`／`research_note`，`research_query` 中性，推进类工具成功后按来源 execution 清零）：达 12 步在尾部注入提醒（保持系统前缀与工具定义不变）；达 20 步在 `execute.before` 选择性拦截非推进工具并继续放行推进工具；连续 4 步被拒触发干净中断（与人工 `/research stop` 隔离，失败自动重试，并发推进成功则取消过期中断），交由既有 `runtime_turn_finished`／`IDLE_LIMIT` 恢复或结项后安静退出。
+
 ## v0.2.9 · 2026-12-03
 
 本版覆盖 [#47](https://github.com/RinshannKaihou/auto-research-opencode/pull/47)、[#48](https://github.com/RinshannKaihou/auto-research-opencode/pull/48) 和 [#49](https://github.com/RinshannKaihou/auto-research-opencode/pull/49)，研究账本沿用 schema 16。
