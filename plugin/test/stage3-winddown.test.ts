@@ -95,4 +95,20 @@ describe("Stage 3 PR-3.1 wind-down advisory messaging and volatile tail placemen
     expect(parts.volatile).toContain("## budget_snapshot")
     expect(parts.volatile).toContain("## node_specialists")
   })
+
+  test("project_runtime with deliverable_ref stays in volatile tail when budget_snapshot is omitted", () => {
+    const rendered = [
+      "Research context:",
+      "## project\n{\"goal\":\"Test\"}",
+      "## role_instructions\n\"Coordinate\"",
+      "## project_runtime\n{\"run_state\":\"running\",\"pause_reason\":null,\"deliverable_ref\":\"pub/P-1#report\"}",
+    ].join("\n\n")
+    const parts = splitResearchContext(rendered)
+    expect(parts.stable).toContain("## project")
+    expect(parts.stable).toContain("## role_instructions")
+    expect(parts.stable).not.toContain("project_runtime")
+    expect(parts.stable).not.toContain("deliverable_ref")
+    expect(parts.volatile).toContain("## project_runtime")
+    expect(parts.volatile).toContain("\"deliverable_ref\":\"pub/P-1#report\"")
+  })
 })
