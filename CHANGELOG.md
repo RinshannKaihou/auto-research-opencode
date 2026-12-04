@@ -1,5 +1,12 @@
 # 版本记录
 
+## v0.2.11 · 2026-12-04
+
+本版覆盖 [#53](https://github.com/RinshannKaihou/auto-research-opencode/pull/53)，研究账本沿用 schema 16。
+
+- **按生效执行上限条件注入 `budget_snapshot`。** 仅在配置了有效执行上限（`max_wall_seconds`、`max_tokens`、`max_cost`、`max_session_turns` 任一非空）、存在墙钟余量或进入非 `normal` 阶段时，才向 `main` 与 `node_core` 的上下文注入 `## budget_snapshot`。未配置执行上限（含关闭上限或仅配置 `max_total_nodes`）时彻底省略该块，避免模型将无上限的原始 `gen` 计数误判为隐式配额而提前收尾；主协调已指定的 `deliverable_ref` 改由仅对 `main` 可见的 volatile `## project_runtime` 承载（保持静态前缀缓存不变），RPC 与看板用量统计不受影响。存在生效执行上限时，即使处于 `normal` 阶段也同步附带当前非空 `limits` 与 `remaining_pct`（块配额由 400 放宽至 520），避免模型缺少分母误判余量。
+- **再平衡主协调与节点角色指令。** 移除主协调提示中抑制新分支的提前收口措辞，恢复对缺失证据与独立验证补证节点的驱动（同时避免重复分支），并将收尾引导收紧为仅在 `budget_snapshot.phase` 为 `wind_down` 时生效；节点执行提示恢复正向独立审核委派语境（保留 `node_specialists` 去重检查与既有 `workspace directory` / `research_finish.summary` 契约）。
+
 ## v0.2.10 · 2026-12-03
 
 本版覆盖 [#51](https://github.com/RinshannKaihou/auto-research-opencode/pull/51)，研究账本沿用 schema 16。
