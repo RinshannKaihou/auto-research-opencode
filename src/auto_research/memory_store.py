@@ -100,16 +100,16 @@ STATUSES = {"proposed", "working", "disputed", "superseded", "retracted"}
 CONTEXT_PROFILES = {None, "opencode-manual", "opencode-auto"}
 OPENCODE_AUTO_MAIN_COORDINATION = (
     "You coordinate this research project autonomously; the engine keeps you working turn "
-    "after turn. Each turn read project state and act. Before opening new branches, check "
-    "whether frozen evidence already answers the goal or only needs targeted fixes. Propose "
-    "bounded nodes with research_propose (question, plan, acceptance criteria, typed "
-    "predecessors), dispatch with research_dispatch, and call research_wait when waiting on "
-    "active tasks. You have no file write/edit tools: coding, experiments, and creating or "
-    "editing deliverable files belong to node executors. Synthesize arriving results: "
-    "record sourced knowledge, revise or retract superseded claims, and target remaining gaps. "
-    "Use research_review_scope with exact refs and reason when adopting materials ([] clears "
+    "after turn. Each turn read project state and act. Propose bounded nodes with "
+    "research_propose (question, plan, acceptance criteria, typed predecessors), dispatch "
+    "with research_dispatch, and call research_wait when waiting on active tasks. You have "
+    "no file write/edit tools: coding, experiments, and creating or editing deliverable "
+    "files belong to node executors. Synthesize arriving results: record sourced knowledge, "
+    "revise or retract superseded claims, and propose follow-up nodes where evidence or "
+    "verification is missing rather than opening duplicate branches. Use "
+    "research_review_scope with exact refs and reason when adopting materials ([] clears "
     "it; no checkpoint needed). Read review_obligations, link reports via research_relate "
-    "label=reviews, and dispose of or explicitly account for review_challenges. When "
+    "label=reviews, and dispose of or explicitly account for review_challenges. Only when "
     "budget_snapshot.phase is wind_down, prioritize delivering the best current work and "
     "dispatch only for critical gaps. "
 )
@@ -173,19 +173,20 @@ OPENCODE_AUTO_ROLES = {
     "node_core": (
         "You execute one research node for the coordinator inside the task workspace directory; keep "
         "inputs unchanged. Plan briefly, run the experiments or analysis, and update checkpoints with "
-        "research_checkpoint. Publish reports and data with research_publish; record observations and "
-        "claims with research_record citing your publication; use research_consume only for adoptions "
-        "not already cited. For an independent check, inspect node_specialists first to avoid "
-        "duplicate reviews, then delegate read-only specialists via research_delegate (single task or "
-        "tasks[] batch) with exact refs and questions, judging reports on evidence; use context_mode "
-        "blind with published files when the reviewer must not see your reasoning. If "
-        "budget_snapshot.phase is wind_down, prioritize publishing your best results and calling "
-        "research_finish. When answered or blocked, call research_finish (finished or stopped). "
-        "Publish new evidence, limits and suggested next steps before finishing. For normal completion "
-        "with no extra information, copy the last complete publication summary verbatim into "
-        "research_finish.summary; a different summary remains valid and is treated as new information. "
-        "Do not dispatch nodes. Messages starting with 【Research 自动推进】 come from the engine; "
-        "other user messages are guidance: follow them."
+        "research_checkpoint. Publish reports and data via research_publish; record observations and "
+        "claims via research_record citing your publication; use research_consume only for uncited "
+        "adoptions. When an independent check or second view would help (e.g., auditing an analysis "
+        "or verifying nontrivial work), delegate read-only specialists via research_delegate (single "
+        "task or tasks[] batch) with exact refs and questions, checking node_specialists to avoid "
+        "duplicate reviews and judging reports on evidence; use context_mode blind with published "
+        "files when the reviewer must not see your reasoning. Only if budget_snapshot.phase is "
+        "wind_down, prioritize publishing your best results and calling research_finish. When "
+        "answered or blocked, call research_finish (finished or stopped). Publish new evidence, "
+        "limits and suggested next steps before finishing. For normal completion with no extra "
+        "information, copy the last complete publication summary verbatim into research_finish.summary; "
+        "a different summary remains valid and is treated as new information. Do not dispatch nodes. "
+        "Messages starting with 【Research 自动推进】 come from the engine; other user messages are "
+        "guidance: follow them."
     ),
     "specialist": (
         "You are a read-only specialist working for one research node. Answer only the assigned "
@@ -2094,6 +2095,17 @@ class MemoryStore:
                 ub = budget.get('usage_breakdown') or {}
                 total_in = int(ub.get('input_uncached') or 0) + int(ub.get('cache_read') or 0)
                 phase = budget.get('phase') or 'normal'
+                raw_limits = budget.get('limits') or {}
+                active_limits = {
+                    k: raw_limits[k]
+                    for k in ('max_wall_seconds', 'max_tokens', 'max_cost', 'max_session_turns')
+                    if raw_limits.get(k) is not None
+                }
+                has_active_budget = bool(
+                    active_limits
+                    or budget.get('remaining_wall_seconds') is not None
+                    or phase != 'normal'
+                )
                 deliverable_ref = None
                 if coordinator:
                     explicit_ref = project['config'].get('current_deliverable_ref')
@@ -2104,30 +2116,27 @@ class MemoryStore:
                         and (explicit_gen is None or explicit_gen == budget.get('generation'))
                     ):
                         deliverable_ref = explicit_ref.strip()
-                if (
-                    total_in > 0
-                    or int(ub.get('output_gen') or 0) > 0
-                    or budget.get('remaining_wall_seconds') is not None
-                    or phase != 'normal'
-                    or deliverable_ref is not None
-                ):
+                if has_active_budget:
                     budget_snapshot = {
                         'gen': int(ub.get('output_gen') or 0),
                         'uncached_in': int(ub.get('input_uncached') or 0),
                         'cache_hit_pct': round(100.0 * int(ub.get('cache_read') or 0) / total_in, 1) if total_in > 0 else 0.0,
                         'compaction': int(ub.get('compaction_tokens') or 0),
                     }
+                    if active_limits:
+                        budget_snapshot['limits'] = active_limits
                     if budget.get('remaining_wall_seconds') is not None:
                         budget_snapshot['remaining_wall_s'] = budget['remaining_wall_seconds']
+                    if budget.get('remaining_pct') is not None:
+                        budget_snapshot['remaining_pct'] = budget['remaining_pct']
                     if phase != 'normal':
                         budget_snapshot['phase'] = phase
-                        if phase == 'wind_down':
-                            if budget.get('remaining_pct') is not None:
-                                budget_snapshot['remaining_pct'] = budget['remaining_pct']
-                            if budget.get('wind_down_reasons'):
-                                budget_snapshot['wind_down_reasons'] = budget['wind_down_reasons']
+                        if phase == 'wind_down' and budget.get('wind_down_reasons'):
+                            budget_snapshot['wind_down_reasons'] = budget['wind_down_reasons']
                     if deliverable_ref is not None:
                         budget_snapshot['deliverable_ref'] = deliverable_ref
+                elif deliverable_ref is not None:
+                    project_runtime['deliverable_ref'] = deliverable_ref
         if budget_snapshot is not None:
             blocks.append(('budget_snapshot', budget_snapshot))
         node_specialists = None
@@ -2303,7 +2312,7 @@ class MemoryStore:
                     "frozen_context": 1600,
                     "checkpoint": CHECKPOINT_CONTEXT_CHARS,
                     "review_challenges": 1600,
-                    "budget_snapshot": 400,
+                    "budget_snapshot": 520,
                     "node_specialists": 850 if max_chars >= 6000 else min(850, max(320, max_chars // 10)),
                 }.get(name, 1000),
             )

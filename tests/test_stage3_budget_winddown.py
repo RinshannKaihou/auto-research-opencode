@@ -324,22 +324,24 @@ def test_budget_snapshot_shared_with_node_core_isolated_from_specialists_and_win
     assert st_normal["remaining_pct"] is not None and st_normal["remaining_pct"] > 20.0
 
     for policy in ("memory-v2", "memory-r1-v1"):
-        main_snap = _extract_block(
-            store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")[policy]["text"],
-            "budget_snapshot",
-        )
+        main_txt = store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        main_snap = _extract_block(main_txt, "budget_snapshot")
         assert main_snap is not None
         assert "phase" not in main_snap
         assert "wind_down_reasons" not in main_snap
+        assert main_snap["limits"] == {"max_wall_seconds": 2700, "max_tokens": 100_000}
+        assert main_snap["remaining_pct"] > 20.0
         assert main_snap["deliverable_ref"] == deliv_ref
+        main_rt = _extract_block(main_txt, "project_runtime")
+        assert main_rt is not None and "deliverable_ref" not in main_rt
 
-        node_snap = _extract_block(
-            store.context_shadow("opencode", "ses_node1", max_chars=12000, profile="opencode-auto")[policy]["text"],
-            "budget_snapshot",
-        )
+        node_txt = store.context_shadow("opencode", "ses_node1", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        node_snap = _extract_block(node_txt, "budget_snapshot")
         assert node_snap is not None
         assert "phase" not in node_snap
         assert "deliverable_ref" not in node_snap
+        assert node_snap["limits"] == {"max_wall_seconds": 2700, "max_tokens": 100_000}
+        assert node_snap["remaining_pct"] > 20.0
         assert node_snap["remaining_wall_s"] is not None
 
         blind_txt = store.context_shadow("opencode", "ses_blind", max_chars=12000, profile="opencode-auto")[policy]["text"]
@@ -509,6 +511,160 @@ def test_node_core_sees_its_own_session_turns_wind_down_independently_of_main(tm
     assert node_ctrl["session_runtime_budget"]["wind_down_reasons"] == ["session_turns"]
 
 
+def test_unlimited_project_omits_budget_snapshot_and_preserves_deliverable_ref(tmp_path: Path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    service = NativeService(tmp_path / "registry.sqlite3")
+    _call(service, "ses_main", "open", "open-u", root=str(root), cwd=str(root), goal="Unlimited budget context check")
+    _call(service, "ses_main", "workflow", "run-u", action="run", fields={"state": "running"})
+    _call(service, "ses_main", "focus", "focus-u", node_id=None, role="planner", mode="auto")
+
+    node = _call(
+        service,
+        "ses_main",
+        "propose",
+        "prop-u1",
+        question="Analyze system behavior",
+        why_now="Initial pass",
+        plan="Run experiment and publish",
+        root_reason="Root",
+    )
+    task = _call(service, "ses_main", "workflow", "task-u1", action="task", fields={"node_id": node["node_id"]})
+    _call(
+        service,
+        "ses_main",
+        "workflow",
+        "ts-u1",
+        action="task_session",
+        fields={"task_id": task["task_id"], "session_id": "ses_node1"},
+    )
+    _call(
+        service,
+        "ses_node1",
+        "open",
+        "open-un1",
+        root=str(root),
+        cwd=str(root),
+        session_role="node_core",
+        node_id=node["node_id"],
+    )
+    _call(service, "ses_node1", "focus", "focus-un1", node_id=node["node_id"], role="core", mode="auto")
+
+    # Record heavy token usage on an unlimited project.
+    _call(
+        service,
+        "ses_main",
+        "runtime_native_event",
+        "uu-s",
+        fields={"phase": "started", "source_key": "step:ses_main:m1", "model": {"id": "m", "providerID": "p"}},
+    )
+    _call(
+        service,
+        "ses_main",
+        "runtime_native_event",
+        "uu-e",
+        fields={
+            "phase": "completed",
+            "source_key": "step:ses_main:m1",
+            "tokens": {"input": 200_000, "output": 500_000, "reasoning": 120_000, "cache": {"read": 1_000_000, "write": 0}},
+            "cost": 3.5,
+        },
+    )
+
+    # RPC still records full usage telemetry even though prompt context omits budget_snapshot.
+    st_unlim = _call(service, "ses_main", "runtime_budget_status", "st-unlim")
+    assert st_unlim["phase"] == "normal"
+    assert st_unlim["usage_breakdown"]["output_gen"] == 620_000
+    assert st_unlim["usage_breakdown"]["input_uncached"] == 200_000
+    assert st_unlim["usage_breakdown"]["cache_read"] == 1_000_000
+
+    store = NativeStore(root)
+    before_v2 = store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")["memory-v2"]["text"]
+    stable_prefix_before = before_v2.split("## project_runtime\n", 1)[0]
+
+    # Publish a deliverable and spawn a blind specialist.
+    (root / "final.md").write_text("# Deliverable\n", encoding="utf-8")
+    pub = _call(
+        service,
+        "ses_node1",
+        "publish",
+        "pub-u1",
+        status="complete",
+        summary="Draft ready",
+        gaps=[],
+        items=[{"item_id": "final", "kind": "report", "source_path": "final.md"}],
+        is_deliverable=True,
+    )
+    deliv_ref = f"pub/{pub['publication_id']}#final"
+    blind = _call(
+        service,
+        "ses_node1",
+        "specialist_create",
+        "spec-ublind",
+        fields={
+            "purpose": "review",
+            "label": "Blind check",
+            "prompt": "Audit draft",
+            "context_mode": "blind",
+            "inputs": [deliv_ref],
+        },
+    )
+    _call(
+        service,
+        "ses_node1",
+        "specialist_bind_child",
+        "bind-ublind",
+        task_id=blind["task_id"],
+        child_session_id="ses_blind",
+        root=str(root),
+        cwd=str(root),
+    )
+
+    for policy in ("memory-v2", "memory-r1-v1"):
+        main_txt = store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        assert "## budget_snapshot" not in main_txt
+        main_rt = _extract_block(main_txt, "project_runtime")
+        assert main_rt is not None and main_rt["deliverable_ref"] == deliv_ref
+
+        node_txt = store.context_shadow("opencode", "ses_node1", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        assert "## budget_snapshot" not in node_txt
+        node_rt = _extract_block(node_txt, "project_runtime")
+        assert node_rt is not None and "deliverable_ref" not in node_rt
+
+        blind_txt = store.context_shadow("opencode", "ses_blind", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        assert "## budget_snapshot" not in blind_txt
+        assert "deliverable_ref" not in blind_txt
+
+    # Designating deliverable_ref in project_runtime keeps the stable prefix before project_runtime untouched.
+    after_v2 = store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")["memory-v2"]["text"]
+    assert after_v2.split("## project_runtime\n", 1)[0] == stable_prefix_before
+
+    # Non-phase limits alone (e.g., max_total_nodes) still omit budget_snapshot.
+    _call(service, "ses_main", "runtime_budget_set", "bud-nodes", limits={"max_total_nodes": 20}, reason="Node cap only")
+    for policy in ("memory-v2", "memory-r1-v1"):
+        main_txt = store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        assert "## budget_snapshot" not in main_txt
+        assert _extract_block(main_txt, "project_runtime")["deliverable_ref"] == deliv_ref
+
+    # Enabling an explicit execution cap surfaces budget_snapshot (with limits + remaining_pct + deliverable_ref).
+    _call(service, "ses_main", "runtime_budget_set", "bud-tok-on", limits={"max_tokens": 5_000_000}, reason="Enable token cap")
+    for policy in ("memory-v2", "memory-r1-v1"):
+        main_txt = store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        snap = _extract_block(main_txt, "budget_snapshot")
+        assert snap is not None
+        assert snap["limits"] == {"max_tokens": 5_000_000}
+        assert snap["remaining_pct"] > 20.0
+        assert snap["deliverable_ref"] == deliv_ref
+        assert "deliverable_ref" not in _extract_block(main_txt, "project_runtime")
+
+    # Disabling the execution cap (setting it to null/off) removes budget_snapshot again and restores project_runtime.deliverable_ref.
+    _call(service, "ses_main", "runtime_budget_set", "bud-tok-off", limits={"max_tokens": None}, reason="Disable token cap")
+    for policy in ("memory-v2", "memory-r1-v1"):
+        main_txt = store.context_shadow("opencode", "ses_main", max_chars=12000, profile="opencode-auto")[policy]["text"]
+        assert "## budget_snapshot" not in main_txt
+        assert _extract_block(main_txt, "project_runtime")["deliverable_ref"] == deliv_ref
+
+
 def test_role_instructions_aligned_with_stage2_and_preserve_existing_contracts():
     node_text = OPENCODE_AUTO_ROLES["node_core"]
     # Existing hard test contract in test_exploration_finish_merge.py MUST stay verbatim.
@@ -519,10 +675,14 @@ def test_role_instructions_aligned_with_stage2_and_preserve_existing_contracts()
     assert "research_delegate" in node_text
     assert "node_specialists" in node_text
     assert "wind_down" in node_text
+    assert "auditing an analysis or verifying nontrivial work" in node_text
+    assert "Only if budget_snapshot.phase is wind_down" in node_text
 
     # Main role text (both contracts) stays compact, domain-neutral, and mentions Stage 2/3 primitives.
     for contract in ("legacy-v1", "evidence-v1"):
         main_text = _main_role_text({"conclusion_contract": contract})
+        assert "Before opening new branches" not in main_text
+        assert "Only when budget_snapshot.phase is wind_down" in main_text
         assert "no file write/edit tools" in main_text
         assert "creating or editing deliverable files belong to node executors" in main_text
         assert "frozen file item" in main_text
