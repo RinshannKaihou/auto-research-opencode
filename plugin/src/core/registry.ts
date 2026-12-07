@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite"
 import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { LEDGER_DIR, LEDGER_FILE, nowIso, type Role } from "./types"
+import { LEDGER_DIR, LEDGER_FILE, LEGACY_LEDGER_FILE, ResearchError, nowIso, type Role } from "./types"
 
 export interface RegistryEntry {
   sessionId: string
@@ -33,6 +33,30 @@ export function canonicalPath(path: string): string {
 
 export function ledgerPathFor(root: string): string {
   return join(root, LEDGER_DIR, LEDGER_FILE)
+}
+
+export function legacyLedgerPathFor(root: string): string {
+  return join(root, LEDGER_DIR, LEGACY_LEDGER_FILE)
+}
+
+/** Walk upward from `directory` to locate a legacy v0.2.x `.research/state.sqlite3` without a v1 ledger. */
+export function findLegacyProjectRoot(directory: string): string | null {
+  let current = canonicalPath(directory)
+  while (true) {
+    if (existsSync(ledgerPathFor(current))) return null
+    if (existsSync(legacyLedgerPathFor(current))) return current
+    const parent = dirname(current)
+    if (parent === current) return null
+    current = parent
+  }
+}
+
+export function legacyLedgerError(root: string): ResearchError {
+  return new ResearchError(
+    "legacy_ledger_detected",
+    `检测到旧版 v0.2.x 研究账本（${legacyLedgerPathFor(root)}）。v1 使用全新 Schema（${LEDGER_DIR}/${LEDGER_FILE}），不再原地自动升级旧库；请切换新目录建项，或备份/迁移旧目录后再初始化。`,
+    { root, legacyPath: legacyLedgerPathFor(root) },
+  )
 }
 
 /** Walk upward from `directory` to locate an initialized `.research/ledger.sqlite3`. */

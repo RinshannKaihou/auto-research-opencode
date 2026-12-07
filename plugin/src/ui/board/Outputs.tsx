@@ -79,6 +79,9 @@ export function OutputsTab(props: {
                       <Show when={item.pub.exportedTo}>
                         <text fg={c.link}>{`导出路径：${item.pub.exportedTo}`}</text>
                       </Show>
+                      <Show when={item.pub.knowledgeRefs.length > 0 || item.item.knowledgeRefs.length > 0}>
+                        <text fg={c.link}>{`关联主张：${[...new Set([...item.pub.knowledgeRefs, ...item.item.knowledgeRefs])].join(" · ")}`}</text>
+                      </Show>
                       <text fg={c.link} marginTop={1}>按 Enter 打开全屏 Markdown 阅读器</text>
                     </Section>
                     <Section context={props.context} title="发布摘要">
@@ -96,6 +99,16 @@ export function OutputsTab(props: {
                     </Show>
                     <Show when={item.entry.evidenceRefs.length > 0}>
                       <text fg={c.link} marginTop={1}>{`依据引用：${item.entry.evidenceRefs.join(" · ")}`}</text>
+                    </Show>
+                    <Show when={item.entry.checks.length > 0}>
+                      <text fg={item.entry.checks.some((ck) => ck.result === "inconsistent") ? c.error : c.success} marginTop={1}>
+                        {`字段检查：${item.entry.checks.map((ck) => `${ck.ref}${ck.path} ${ck.op} ${JSON.stringify(ck.value)} → ${ck.result}`).join("；")}`}
+                      </text>
+                    </Show>
+                    <Show when={item.entry.impactedBy.length > 0}>
+                      <text fg={c.warning} marginTop={1}>
+                        {`上游影响：${item.entry.impactedBy.map((t) => `${t.from}(${t.changeKind}/${t.via})`).join(" · ")}`}
+                      </text>
                     </Show>
                     <text fg={c.muted} marginTop={1}>
                       {`来源：${item.entry.authorNodeId ?? "主协调"} · ${shortClock(item.entry.createdAt)}`}

@@ -15,20 +15,30 @@ import {
   type ExportResult,
 } from "./artifacts"
 import { checkBudgetExhausted, computeBudgetSnapshot } from "./budget"
-import { canonicalPath, ledgerPathFor } from "./registry"
+import { evaluateFieldChecks } from "./checks"
+import { canonicalPath, ledgerPathFor, legacyLedgerError, legacyLedgerPathFor } from "./registry"
 import {
+  AFFECTED_SCOPE_MODES,
+  CHANGE_KINDS,
   KNOWLEDGE_KINDS,
   RELATION_LABELS,
+  REVIEW_KINDS,
+  REVIEW_VERDICTS,
   ResearchError,
   SCHEMA_VERSION,
   nowIso,
   parseJson,
+  type AffectedScopeMode,
   type BudgetLimits,
   type BudgetSnapshot,
   type BudgetState,
+  type ChangeKind,
   type ConclusionOutcome,
   type ConclusionRow,
   type EventRow,
+  type FieldCheckResult,
+  type FieldCheckSpec,
+  type ImpactTrace,
   type KnowledgeKind,
   type KnowledgeRow,
   type KnowledgeStatus,
@@ -41,7 +51,9 @@ import {
   type PublicationStatus,
   type RelationLabel,
   type RelationRow,
+  type ReviewKind,
   type ReviewStatus,
+  type ReviewVerdict,
   type Role,
   type RunState,
   type SessionRow,
@@ -131,6 +143,7 @@ CREATE TABLE IF NOT EXISTS publications (
   title TEXT,
   is_deliverable INTEGER NOT NULL DEFAULT 0,
   exported_to TEXT,
+  knowledge_refs_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL
 );
 
@@ -141,6 +154,7 @@ CREATE TABLE IF NOT EXISTS publication_items (
   sha256 TEXT NOT NULL,
   bytes INTEGER NOT NULL,
   mime TEXT NOT NULL,
+  knowledge_refs_json TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY (pub_id, item_id)
 );
 
@@ -151,6 +165,9 @@ CREATE TABLE IF NOT EXISTS knowledge (
   statement TEXT NOT NULL,
   conditions TEXT,
   evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+  checks_json TEXT NOT NULL DEFAULT '[]',
+  change_kind TEXT,
+  impacted_by_json TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'active',
   author_node_id TEXT,
   created_at TEXT NOT NULL,
@@ -162,6 +179,9 @@ CREATE TABLE IF NOT EXISTS relations (
   source_ref TEXT NOT NULL,
   target_ref TEXT NOT NULL,
   label TEXT NOT NULL,
+  review_kind TEXT,
+  review_result TEXT,
+  limitations_json TEXT NOT NULL DEFAULT '[]',
   note TEXT,
   author_node_id TEXT,
   created_at TEXT NOT NULL
@@ -239,6 +259,7 @@ export interface PublishItemInput {
   path?: string
   content?: string
   mime?: string
+  knowledgeRefs?: string[]
 }
 
 export interface PublishInput {
@@ -246,6 +267,7 @@ export interface PublishInput {
   summary: string
   title?: string
   items: PublishItemInput[]
+  knowledgeRefs?: string[]
   isDeliverable?: boolean
   exportTo?: string
 }
@@ -273,10 +295,14 @@ export class ResearchLedger {
     this.dbPath = ledgerPathFor(this.root)
     if (options.readonly) {
       if (!existsSync(this.dbPath)) {
+        if (existsSync(legacyLedgerPathFor(this.root))) throw legacyLedgerError(this.root)
         throw new ResearchError("project_not_found", `No research ledger at ${this.root}`)
       }
       this.db = new Database(this.dbPath, { readonly: true })
       return
+    }
+    if (!existsSync(this.dbPath) && existsSync(legacyLedgerPathFor(this.root))) {
+      throw legacyLedgerError(this.root)
     }
     if (options.create !== false) mkdirSync(dirname(this.dbPath), { recursive: true })
     this.db = new Database(this.dbPath, { readwrite: true, create: options.create !== false })
@@ -983,10 +1009,32 @@ export class ResearchLedger {
 
   // ---------- Publications ----------
 
+  private normalizeKnowledgeRefs(refs: string[] | undefined): string[] {
+    if (!refs?.length) return []
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const raw of refs) {
+      const parsed = parseRef(raw)
+      if (parsed.kind !== "knowledge") {
+        throw new ResearchError("invalid_knowledge_ref", `knowledge_refs 必须指向 knowledge/K-xxx[@rev]：${raw}`)
+      }
+      const entry = this.getKnowledge(parsed.id, parsed.rev)
+      if (!entry) throw new ResearchError("ref_not_found", `知识条目不存在：${raw}`)
+      const pinned = `knowledge/${entry.id}@${entry.rev}`
+      if (!seen.has(pinned)) {
+        seen.add(pinned)
+        out.push(pinned)
+      }
+    }
+    return out
+  }
+
   private loadPubItems(pubId: string): PublicationItem[] {
     return (
       this.db
-        .query("SELECT pub_id, item_id, rel_path, sha256, bytes, mime FROM publication_items WHERE pub_id = ? ORDER BY rowid ASC")
+        .query(
+          "SELECT pub_id, item_id, rel_path, sha256, bytes, mime, knowledge_refs_json FROM publication_items WHERE pub_id = ? ORDER BY rowid ASC",
+        )
         .all(pubId) as any[]
     ).map((r) => ({
       pubId: r.pub_id,
@@ -995,6 +1043,7 @@ export class ResearchLedger {
       sha256: r.sha256,
       bytes: r.bytes,
       mime: r.mime,
+      knowledgeRefs: parseJson<string[]>(r.knowledge_refs_json, []),
     }))
   }
 
@@ -1008,6 +1057,7 @@ export class ResearchLedger {
       title: row.title,
       isDeliverable: Boolean(row.is_deliverable),
       exportedTo: row.exported_to,
+      knowledgeRefs: parseJson<string[]>(row.knowledge_refs_json, []),
       items: this.loadPubItems(row.id),
       createdAt: row.created_at,
     }
@@ -1040,8 +1090,9 @@ export class ResearchLedger {
         ? (this.getNode(sess.nodeId)?.workspacePath ?? this.root)
         : this.root
 
+    const pubKnowledgeRefs = this.normalizeKnowledgeRefs(input.knowledgeRefs)
     // Freeze files before committing DB transaction.
-    const frozen: { itemId: string; relPath: string; sha256: string; bytes: number; mime: string }[] = []
+    const frozen: { itemId: string; relPath: string; sha256: string; bytes: number; mime: string; knowledgeRefs: string[] }[] = []
     const seenIds = new Set<string>()
     for (const item of input.items) {
       const itemId = item.itemId.trim()
@@ -1050,12 +1101,27 @@ export class ResearchLedger {
       }
       if (seenIds.has(itemId)) throw new ResearchError("duplicate_item_id", `重复的 item_id：${itemId}`)
       seenIds.add(itemId)
+      const itemKnowledgeRefs = this.normalizeKnowledgeRefs(item.knowledgeRefs)
       if (item.path) {
         const obj = freezeFile(this.root, allowedBase, item.path)
-        frozen.push({ itemId, relPath: item.path, sha256: obj.sha256, bytes: obj.bytes, mime: item.mime ?? obj.mime })
+        frozen.push({
+          itemId,
+          relPath: item.path,
+          sha256: obj.sha256,
+          bytes: obj.bytes,
+          mime: item.mime ?? obj.mime,
+          knowledgeRefs: itemKnowledgeRefs,
+        })
       } else if (typeof item.content === "string") {
         const obj = storeBytes(this.root, Buffer.from(item.content, "utf8"), item.mime ?? "text/markdown")
-        frozen.push({ itemId, relPath: `${itemId}.md`, sha256: obj.sha256, bytes: obj.bytes, mime: obj.mime })
+        frozen.push({
+          itemId,
+          relPath: `${itemId}.md`,
+          sha256: obj.sha256,
+          bytes: obj.bytes,
+          mime: obj.mime,
+          knowledgeRefs: itemKnowledgeRefs,
+        })
       } else {
         throw new ResearchError("invalid_item", `item ${itemId} 必须提供 path 或 content`)
       }
@@ -1068,8 +1134,8 @@ export class ResearchLedger {
       const primaryRef = `pub/${pubId}#${frozen[0]!.itemId}`
       this.db
         .query(
-          `INSERT INTO publications (id, node_id, generation, status, summary, title, is_deliverable, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO publications (id, node_id, generation, status, summary, title, is_deliverable, knowledge_refs_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           pubId,
@@ -1079,15 +1145,16 @@ export class ResearchLedger {
           input.summary.trim(),
           input.title?.trim() ?? null,
           input.isDeliverable ? 1 : 0,
+          JSON.stringify(pubKnowledgeRefs),
           now,
         )
       for (const item of frozen) {
         this.db
           .query(
-            `INSERT INTO publication_items (pub_id, item_id, rel_path, sha256, bytes, mime)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO publication_items (pub_id, item_id, rel_path, sha256, bytes, mime, knowledge_refs_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(pubId, item.itemId, item.relPath, item.sha256, item.bytes, item.mime)
+          .run(pubId, item.itemId, item.relPath, item.sha256, item.bytes, item.mime, JSON.stringify(item.knowledgeRefs))
       }
       if (input.isDeliverable) {
         this.db.query("UPDATE project SET deliverable_ref = ?, updated_at = ? WHERE id = 1").run(primaryRef, now)
@@ -1127,7 +1194,25 @@ export class ResearchLedger {
       statement: row.statement,
       conditions: row.conditions,
       evidenceRefs: parseJson<string[]>(row.evidence_refs_json, []),
+      checks: parseJson<FieldCheckResult[]>(row.checks_json, []),
+      changeKind: (row.change_kind ?? null) as ChangeKind | null,
+      impactedBy: parseJson<ImpactTrace[]>(row.impacted_by_json, []),
       status: row.status as KnowledgeStatus,
+      authorNodeId: row.author_node_id,
+      createdAt: row.created_at,
+    }
+  }
+
+  private mapRelation(row: any): RelationRow {
+    return {
+      id: row.id,
+      sourceRef: row.source_ref,
+      targetRef: row.target_ref,
+      label: row.label as RelationLabel,
+      reviewKind: (row.review_kind ?? null) as ReviewKind | null,
+      reviewResult: (row.review_result ?? null) as ReviewVerdict | null,
+      limitations: parseJson<string[]>(row.limitations_json, []),
+      note: row.note,
       authorNodeId: row.author_node_id,
       createdAt: row.created_at,
     }
@@ -1157,12 +1242,19 @@ export class ResearchLedger {
 
   recordKnowledge(
     sessionId: string,
-    input: { kind: KnowledgeKind; statement: string; conditions?: string | null; evidenceRefs?: string[] },
+    input: {
+      kind: KnowledgeKind
+      statement: string
+      conditions?: string | null
+      evidenceRefs?: string[]
+      checks?: FieldCheckSpec[]
+    },
   ): KnowledgeRow {
     if (!KNOWLEDGE_KINDS.includes(input.kind)) {
       throw new ResearchError("invalid_kind", `未知知识类型：${input.kind}`)
     }
     if (!input.statement?.trim()) throw new ResearchError("invalid_statement", "知识内容 statement 不能为空")
+    const evaluatedChecks = evaluateFieldChecks(this.root, input.kind, input.checks, (r) => this.resolveObjectSha(r))
     return this.tx(() => {
       const project = this.requireProject()
       const sess = this.getSession(sessionId)
@@ -1171,13 +1263,163 @@ export class ResearchLedger {
       const now = nowIso()
       this.db
         .query(
-          `INSERT INTO knowledge (id, rev, kind, statement, conditions, evidence_refs_json, status, author_node_id, created_at)
-           VALUES (?, 1, ?, ?, ?, ?, 'active', ?, ?)`,
+          `INSERT INTO knowledge (id, rev, kind, statement, conditions, evidence_refs_json, checks_json, status, author_node_id, created_at)
+           VALUES (?, 1, ?, ?, ?, ?, ?, 'active', ?, ?)`,
         )
-        .run(id, input.kind, input.statement.trim(), input.conditions?.trim() ?? null, JSON.stringify(input.evidenceRefs ?? []), sess.nodeId, now)
-      this.appendEventInTx(project.generation, sessionId, sess.nodeId, "knowledge.recorded", { id, rev: 1, kind: input.kind })
+        .run(
+          id,
+          input.kind,
+          input.statement.trim(),
+          input.conditions?.trim() ?? null,
+          JSON.stringify(input.evidenceRefs ?? []),
+          JSON.stringify(evaluatedChecks),
+          sess.nodeId,
+          now,
+        )
+      this.appendEventInTx(project.generation, sessionId, sess.nodeId, "knowledge.recorded", {
+        id,
+        rev: 1,
+        kind: input.kind,
+        checks: evaluatedChecks.map((c) => ({ ref: c.ref, path: c.path, result: c.result })),
+      })
       return this.getKnowledge(id, 1)!
     })
+  }
+
+  /**
+   * Version-exact reverse BFS impact propagation across historical knowledge revisions.
+   * Traverses evidential support (`evidence_refs`, `grounded_in`, `depends_on`), intentionally
+   * excluding `motivated_by` (inspiration/motivation is not evidential grounding).
+   */
+  private propagateImpactInTx(
+    originId: string,
+    originVersionRef: string,
+    rootRefs: string[],
+    changeKind: ChangeKind,
+  ): { knowledge: string[]; publications: string[] } {
+    if (!rootRefs.length) return { knowledge: [], publications: [] }
+    const allKnow = this.db
+      .query("SELECT id, rev, evidence_refs_json, status, impacted_by_json FROM knowledge ORDER BY id ASC, rev ASC")
+      .all() as { id: string; rev: number; evidence_refs_json: string; status: string; impacted_by_json: string }[]
+    const latestById = new Map<string, { rev: number; status: string; impactedBy: ImpactTrace[] }>()
+    const statusByRef = new Map<string, string>()
+    const citers = new Map<string, { userRef: string; via: string }[]>()
+    const addEdge = (usedKey: string, userRef: string, via: string) => {
+      const list = citers.get(usedKey) ?? []
+      list.push({ userRef, via })
+      citers.set(usedKey, list)
+    }
+
+    for (const row of allKnow) {
+      const ref = `knowledge/${row.id}@${row.rev}`
+      statusByRef.set(ref, row.status)
+      const prev = latestById.get(row.id)
+      if (!prev || row.rev > prev.rev) {
+        latestById.set(row.id, {
+          rev: row.rev,
+          status: row.status,
+          impactedBy: parseJson<ImpactTrace[]>(row.impacted_by_json, []),
+        })
+      }
+      for (const ev of parseJson<string[]>(row.evidence_refs_json, [])) {
+        try {
+          const parsed = parseRef(ev)
+          if (parsed.kind !== "knowledge") continue
+          const key = parsed.rev !== undefined ? `knowledge/${parsed.id}@${parsed.rev}` : `knowledge/${parsed.id}`
+          addEdge(key, ref, "evidence_refs")
+        } catch {}
+      }
+    }
+
+    // Only evidential support edges propagate (`grounded_in` / `depends_on`); `motivated_by` does not.
+    const supportRels = this.db
+      .query("SELECT source_ref, target_ref, label FROM relations WHERE label IN ('grounded_in', 'depends_on')")
+      .all() as { source_ref: string; target_ref: string; label: string }[]
+    for (const rel of supportRels) {
+      try {
+        const src = parseRef(rel.source_ref)
+        const tgt = parseRef(rel.target_ref)
+        if (src.kind !== "knowledge" || tgt.kind !== "knowledge") continue
+        const srcRev = src.rev ?? latestById.get(src.id)?.rev
+        if (!srcRev) continue
+        const srcRef = `knowledge/${src.id}@${srcRev}`
+        const tgtKey = tgt.rev !== undefined ? `knowledge/${tgt.id}@${tgt.rev}` : `knowledge/${tgt.id}`
+        addEdge(tgtKey, srcRef, rel.label)
+      } catch {}
+    }
+
+    const affected = new Map<string, string>()
+    const frontier: string[] = []
+    for (const r of rootRefs) {
+      if (!affected.has(r)) {
+        affected.set(r, "root")
+        frontier.push(r)
+      }
+    }
+    while (frontier.length) {
+      const usedRef = frontier.shift()!
+      const keys = [usedRef]
+      try {
+        const p = parseRef(usedRef)
+        if (p.kind === "knowledge") keys.push(`knowledge/${p.id}`)
+      } catch {}
+      for (const key of keys) {
+        for (const edge of citers.get(key) ?? []) {
+          if (affected.has(edge.userRef)) continue
+          affected.set(edge.userRef, edge.via)
+          if (statusByRef.get(edge.userRef) !== "retracted") {
+            frontier.push(edge.userRef)
+          }
+        }
+      }
+    }
+
+    const challengedKnowledge: string[] = []
+    for (const [ref, via] of affected) {
+      if (via === "root") continue
+      let parsed
+      try {
+        parsed = parseRef(ref)
+      } catch {
+        continue
+      }
+      if (parsed.kind !== "knowledge" || parsed.id === originId || parsed.rev === undefined) continue
+      const latest = latestById.get(parsed.id)
+      if (!latest || latest.rev !== parsed.rev) continue
+      if (latest.status !== "active" && latest.status !== "challenged") continue
+      const trace: ImpactTrace = { from: originVersionRef, changeKind, via }
+      const nextTraces = [...latest.impactedBy, trace]
+      latest.impactedBy = nextTraces
+      latest.status = "challenged"
+      this.db
+        .query("UPDATE knowledge SET status = 'challenged', impacted_by_json = ? WHERE id = ? AND rev = ?")
+        .run(JSON.stringify(nextTraces), parsed.id, parsed.rev)
+      challengedKnowledge.push(ref)
+    }
+
+    // Collect publications pinning any affected knowledge version (top-level or item-level).
+    const affectedPubs = new Set<string>()
+    const pubRows = this.db.query("SELECT id, knowledge_refs_json FROM publications").all() as {
+      id: string
+      knowledge_refs_json: string
+    }[]
+    for (const row of pubRows) {
+      if (parseJson<string[]>(row.knowledge_refs_json, []).some((r) => affected.has(r))) {
+        affectedPubs.add(`pub/${row.id}`)
+      }
+    }
+    const itemRows = this.db.query("SELECT pub_id, item_id, knowledge_refs_json FROM publication_items").all() as {
+      pub_id: string
+      item_id: string
+      knowledge_refs_json: string
+    }[]
+    for (const row of itemRows) {
+      if (parseJson<string[]>(row.knowledge_refs_json, []).some((r) => affected.has(r))) {
+        affectedPubs.add(`pub/${row.pub_id}#${row.item_id}`)
+      }
+    }
+
+    return { knowledge: challengedKnowledge, publications: [...affectedPubs] }
   }
 
   reviseKnowledge(
@@ -1187,12 +1429,23 @@ export class ResearchLedger {
       statement?: string
       conditions?: string | null
       evidenceRefs?: string[]
+      checks?: FieldCheckSpec[]
       status?: KnowledgeStatus
+      changeKind?: ChangeKind
+      affectedScopeMode?: AffectedScopeMode
+      affectedScope?: string[]
       reason: string
     },
-  ): KnowledgeRow {
+  ): KnowledgeRow & { affected: { knowledge: string[]; publications: string[] } } {
     const parsed = parseRef(input.ref)
     if (parsed.kind !== "knowledge") throw new ResearchError("invalid_ref", `需要 knowledge/K-xxx[@rev] 引用：${input.ref}`)
+    if (input.changeKind !== undefined && !CHANGE_KINDS.includes(input.changeKind)) {
+      throw new ResearchError("invalid_change", `非法 change_kind：${input.changeKind}`)
+    }
+    if (input.affectedScopeMode !== undefined && !AFFECTED_SCOPE_MODES.includes(input.affectedScopeMode)) {
+      throw new ResearchError("invalid_change", `非法 affected_scope_mode：${input.affectedScopeMode}`)
+    }
+
     return this.tx(() => {
       const project = this.requireProject()
       const sess = this.getSession(sessionId)
@@ -1202,14 +1455,69 @@ export class ResearchLedger {
       if (parsed.rev !== undefined && parsed.rev !== current.rev) {
         throw new ResearchError("revision_conflict", `${parsed.id} 当前最新版本为 @${current.rev}，请基于最新版修订`)
       }
+
+      const retracts = input.status === "retracted" || input.changeKind === "retract"
+      if (input.status === "retracted" && input.changeKind && input.changeKind !== "retract") {
+        throw new ResearchError("invalid_change", "撤回知识必须使用 change_kind='retract'")
+      }
+      const changeKind: ChangeKind = retracts ? "retract" : (input.changeKind ?? "reword")
+      const nextStatus: KnowledgeStatus = retracts ? "retracted" : (input.status ?? "active")
+      if (retracts && input.affectedScopeMode === "none") {
+        throw new ResearchError("invalid_change", "撤回知识不能声明 affected_scope_mode='none'")
+      }
+
+      let scopeMode: AffectedScopeMode =
+        input.affectedScopeMode ??
+        (changeKind === "retract" || changeKind === "correct"
+          ? "unknown"
+          : changeKind === "narrow"
+            ? "versions"
+            : "none")
+      let scopeRefs: string[] = []
+      if (scopeMode !== "versions") {
+        if (input.affectedScope?.length) {
+          throw new ResearchError("invalid_change", `affected_scope_mode='${scopeMode}' 时 affected_scope 必须为空`)
+        }
+      } else {
+        const rawScope = input.affectedScope?.length
+          ? input.affectedScope
+          : input.affectedScopeMode === undefined && changeKind === "narrow"
+            ? [`knowledge/${current.id}@${current.rev}`]
+            : []
+        if (!rawScope.length) {
+          throw new ResearchError("invalid_change", "affected_scope_mode='versions' 时必须提供非空 affected_scope")
+        }
+        const seen = new Set<string>()
+        for (const item of rawScope) {
+          const p = parseRef(item)
+          if (p.kind !== "knowledge" || p.id !== current.id || p.rev === undefined || p.rev > current.rev) {
+            throw new ResearchError("invalid_change", `affected_scope 只能指定 ${current.id} 已存在的历史版本：${item}`)
+          }
+          if (!this.getKnowledge(p.id, p.rev)) {
+            throw new ResearchError("invalid_change", `affected_scope 指定版本不存在：${item}`)
+          }
+          const exact = `knowledge/${p.id}@${p.rev}`
+          if (!seen.has(exact)) {
+            seen.add(exact)
+            scopeRefs.push(exact)
+          }
+        }
+      }
+
+      const nextChecks: FieldCheckResult[] =
+        input.checks !== undefined
+          ? evaluateFieldChecks(this.root, current.kind, input.checks, (r) => this.resolveObjectSha(r))
+          : nextStatus === "retracted"
+            ? []
+            : current.checks
+
       const nextRev = current.rev + 1
       const now = nowIso()
-      const nextStatus: KnowledgeStatus = input.status ?? "active"
       this.db.query("UPDATE knowledge SET status = 'superseded' WHERE id = ? AND rev = ?").run(current.id, current.rev)
       this.db
         .query(
-          `INSERT INTO knowledge (id, rev, kind, statement, conditions, evidence_refs_json, status, author_node_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO knowledge (id, rev, kind, statement, conditions, evidence_refs_json, checks_json, change_kind, impacted_by_json, status, author_node_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`,
         )
         .run(
           current.id,
@@ -1218,27 +1526,59 @@ export class ResearchLedger {
           (input.statement ?? current.statement).trim(),
           input.conditions !== undefined ? input.conditions : current.conditions,
           JSON.stringify(input.evidenceRefs ?? current.evidenceRefs),
+          JSON.stringify(nextChecks),
+          changeKind,
           nextStatus,
           sess.nodeId,
           now,
         )
+
+      let rootRefs: string[] = []
+      if (scopeMode === "versions") {
+        rootRefs = scopeRefs
+      } else if (scopeMode === "unknown") {
+        const priorRows = this.db
+          .query("SELECT rev FROM knowledge WHERE id = ? AND rev < ? ORDER BY rev ASC")
+          .all(current.id, nextRev) as { rev: number }[]
+        rootRefs = priorRows.map((r) => `knowledge/${current.id}@${r.rev}`)
+      }
+      const affected = this.propagateImpactInTx(current.id, `knowledge/${current.id}@${nextRev}`, rootRefs, changeKind)
+
       this.appendEventInTx(project.generation, sessionId, sess.nodeId, "knowledge.revised", {
         id: current.id,
         fromRev: current.rev,
         toRev: nextRev,
+        changeKind,
+        affectedScopeMode: scopeMode,
+        affected,
         reason: input.reason,
       })
-      return this.getKnowledge(current.id, nextRev)!
+      return { ...this.getKnowledge(current.id, nextRev)!, affected }
     })
   }
 
   addRelation(
     sessionId: string,
-    input: { sourceRef: string; targetRef: string; label: RelationLabel; note?: string | null },
+    input: {
+      sourceRef: string
+      targetRef: string
+      label: RelationLabel
+      reviewKind?: ReviewKind | null
+      reviewResult?: ReviewVerdict | null
+      limitations?: string[]
+      note?: string | null
+    },
   ): RelationRow {
     if (!RELATION_LABELS.includes(input.label)) {
       throw new ResearchError("invalid_label", `未知关系类型：${input.label}`)
     }
+    if (input.reviewKind !== undefined && input.reviewKind !== null && !REVIEW_KINDS.includes(input.reviewKind)) {
+      throw new ResearchError("invalid_review_kind", `未知审阅类型：${input.reviewKind}`)
+    }
+    if (input.reviewResult !== undefined && input.reviewResult !== null && !REVIEW_VERDICTS.includes(input.reviewResult)) {
+      throw new ResearchError("invalid_review_result", `未知审阅结果：${input.reviewResult}`)
+    }
+    const limitations = (input.limitations ?? []).map((s) => s.trim()).filter(Boolean)
     return this.tx(() => {
       const project = this.requireProject()
       const sess = this.getSession(sessionId)
@@ -1246,11 +1586,21 @@ export class ResearchLedger {
       const now = nowIso()
       const res = this.db
         .query(
-          `INSERT INTO relations (source_ref, target_ref, label, note, author_node_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO relations (source_ref, target_ref, label, review_kind, review_result, limitations_json, note, author_node_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(input.sourceRef.trim(), input.targetRef.trim(), input.label, input.note?.trim() ?? null, sess.nodeId, now)
-      if (input.label === "challenges") {
+        .run(
+          input.sourceRef.trim(),
+          input.targetRef.trim(),
+          input.label,
+          input.reviewKind ?? null,
+          input.reviewResult ?? null,
+          JSON.stringify(limitations),
+          input.note?.trim() ?? null,
+          sess.nodeId,
+          now,
+        )
+      if (input.label === "challenges" || input.reviewResult === "challenges") {
         try {
           const target = parseRef(input.targetRef)
           if (target.kind === "knowledge") {
@@ -1267,17 +1617,10 @@ export class ResearchLedger {
         sourceRef: input.sourceRef,
         targetRef: input.targetRef,
         label: input.label,
+        ...(input.reviewKind ? { reviewKind: input.reviewKind, reviewResult: input.reviewResult ?? null } : {}),
       })
       const row = this.db.query("SELECT * FROM relations WHERE id = ?").get(Number(res.lastInsertRowid)) as any
-      return {
-        id: row.id,
-        sourceRef: row.source_ref,
-        targetRef: row.target_ref,
-        label: row.label,
-        note: row.note,
-        authorNodeId: row.author_node_id,
-        createdAt: row.created_at,
-      }
+      return this.mapRelation(row)
     })
   }
 
@@ -1613,12 +1956,49 @@ export class ResearchLedger {
         const targetList = [...challengeTargets]
         const placeholders = targetList.map(() => "?").join(",")
         const directChallenge = this.db
-          .query(`SELECT id FROM relations WHERE label = 'challenges' AND target_ref IN (${placeholders}) LIMIT 1`)
+          .query(
+            `SELECT id FROM relations WHERE (label = 'challenges' OR review_result = 'challenges') AND target_ref IN (${placeholders}) LIMIT 1`,
+          )
           .get(...targetList)
-        if (challengedKnowledge.length || directChallenge) {
+        const inconsistentChecks = this.listLatestKnowledge({ status: "active" }).filter((k) =>
+          k.checks.some((c) => c.result === "inconsistent"),
+        )
+        if (inconsistentChecks.length) {
+          throw new ResearchError(
+            "inconsistent_field_checks",
+            `存在字段检查不一致的主张（${inconsistentChecks.map((k) => `knowledge/${k.id}@${k.rev}`).join(", ")}）；请先核实并修订，或将 outcome 设为 partial。`,
+          )
+        }
+        // Check pinned knowledge_refs bound to final_ref's publication/items for retracted or invalidated versions.
+        const boundKnowRefs = new Set<string>(pub.knowledgeRefs)
+        for (const item of finalItems) {
+          for (const kr of item.knowledgeRefs) boundKnowRefs.add(kr)
+        }
+        const staleBound: string[] = []
+        for (const kr of boundKnowRefs) {
+          try {
+            const kp = parseRef(kr)
+            if (kp.kind !== "knowledge") continue
+            const latest = this.getKnowledge(kp.id)
+            if (!latest) continue
+            const invalidatedSincePin =
+              kp.rev !== undefined &&
+              latest.rev > kp.rev &&
+              Boolean(
+                this.db
+                  .query("SELECT 1 FROM knowledge WHERE id = ? AND rev > ? AND change_kind IN ('retract', 'correct', 'narrow') LIMIT 1")
+                  .get(kp.id, kp.rev),
+              )
+            if (latest.status === "retracted" || latest.status === "challenged" || invalidatedSincePin) {
+              staleBound.push(kr)
+            }
+          } catch {}
+        }
+        if (challengedKnowledge.length || directChallenge || staleBound.length) {
+          const detail = staleBound.length ? `（最终成稿绑定了已撤回/已变更/受质疑主张：${staleBound.join(", ")}）` : ""
           throw new ResearchError(
             "unresolved_challenges",
-            "存在未处置的异议（challenged）；请先修订/回应异议，或将 outcome 设为 partial 并在 gaps 中记录。",
+            `存在未处置的异议（challenged）${detail}；请先修订/回应异议，或将 outcome 设为 partial 并在 gaps 中记录。`,
           )
         }
       }
@@ -1834,14 +2214,6 @@ export class ResearchLedger {
     const rows = targetRef
       ? (this.db.query("SELECT * FROM relations WHERE target_ref = ? ORDER BY id DESC").all(targetRef) as any[])
       : (this.db.query("SELECT * FROM relations ORDER BY id DESC LIMIT 200").all() as any[])
-    return rows.map((r) => ({
-      id: r.id,
-      sourceRef: r.source_ref,
-      targetRef: r.target_ref,
-      label: r.label as RelationLabel,
-      note: r.note,
-      authorNodeId: r.author_node_id,
-      createdAt: r.created_at,
-    }))
+    return rows.map((r) => this.mapRelation(r))
   }
 }

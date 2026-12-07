@@ -7,7 +7,16 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { appendObservation } from "../core/budget"
 import type { ConcludeInput, PublishInput } from "../core/ledger"
 import { queryLedger, readSpecialistInput } from "../core/query"
-import type { KnowledgeKind, KnowledgeStatus, RelationLabel } from "../core/types"
+import type {
+  AffectedScopeMode,
+  ChangeKind,
+  FieldCheckSpec,
+  KnowledgeKind,
+  KnowledgeStatus,
+  RelationLabel,
+  ReviewKind,
+  ReviewVerdict,
+} from "../core/types"
 import { BLIND_SYSTEM, buildSessionContext, markHistoryCacheBoundary, researchStateMessage } from "./context"
 import type { ResearchEngine } from "./engine"
 import { CoordinatorLoopGuard, assertResearchToolsPresent, isSessionMove, locationDriftError, sameDirectory } from "./guards"
@@ -130,11 +139,13 @@ export async function runResearchTool(
         status: args.status,
         summary: String(args.summary),
         title: typeof args.title === "string" ? args.title : undefined,
+        knowledgeRefs: Array.isArray(args.knowledge_refs) ? args.knowledge_refs.map(String) : undefined,
         items: (args.items ?? []).map((item: any) => ({
           itemId: String(item.item_id),
           path: typeof item.path === "string" ? item.path : undefined,
           content: typeof item.content === "string" ? item.content : undefined,
           mime: typeof item.mime === "string" ? item.mime : undefined,
+          knowledgeRefs: Array.isArray(item.knowledge_refs) ? item.knowledge_refs.map(String) : undefined,
         })),
         isDeliverable: Boolean(args.is_deliverable),
         exportTo: typeof args.export_to === "string" ? args.export_to : undefined,
@@ -151,6 +162,7 @@ export async function runResearchTool(
             statement: String(args.statement ?? ""),
             conditions: typeof args.conditions === "string" ? args.conditions : null,
             evidenceRefs: Array.isArray(args.evidence_refs) ? args.evidence_refs.map(String) : [],
+            checks: Array.isArray(args.checks) ? (args.checks as FieldCheckSpec[]) : undefined,
           })
           break
         case "revise":
@@ -159,7 +171,11 @@ export async function runResearchTool(
             statement: typeof args.statement === "string" ? args.statement : undefined,
             conditions: args.conditions !== undefined ? (args.conditions ? String(args.conditions) : null) : undefined,
             evidenceRefs: Array.isArray(args.evidence_refs) ? args.evidence_refs.map(String) : undefined,
+            checks: Array.isArray(args.checks) ? (args.checks as FieldCheckSpec[]) : undefined,
             status: args.status as KnowledgeStatus | undefined,
+            changeKind: args.change_kind as ChangeKind | undefined,
+            affectedScopeMode: args.affected_scope_mode as AffectedScopeMode | undefined,
+            affectedScope: Array.isArray(args.affected_scope) ? args.affected_scope.map(String) : undefined,
             reason: String(args.reason ?? "revised"),
           })
           break
@@ -168,6 +184,9 @@ export async function runResearchTool(
             sourceRef: String(args.source_ref ?? ""),
             targetRef: String(args.target_ref ?? ""),
             label: args.label as RelationLabel,
+            reviewKind: typeof args.review_kind === "string" ? (args.review_kind as ReviewKind) : null,
+            reviewResult: typeof args.result === "string" ? (args.result as ReviewVerdict) : null,
+            limitations: Array.isArray(args.limitations) ? args.limitations.map(String) : undefined,
             note: typeof args.note === "string" ? args.note : null,
           })
           break

@@ -3,7 +3,7 @@
  * OpenCode V2 fake host context (no mocks of SQLite or ledger internals).
  */
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin from "../index"
@@ -491,6 +491,100 @@ describe("plugin/index.ts end-to-end", () => {
       host.events.push({ type: "session.execution.succeeded", id: "ev_alive", data: { sessionID: "ses_main" } })
       await host.flush()
       expect(host.synthetics.length).toBe(before + 1)
+    } finally {
+      await host.dispose?.()
+    }
+  })
+
+  test("S2 legacy state.sqlite3 blocks silent init/auto/board and tool layer wires checks[], knowledge_refs, grounded_in, and retraction", async () => {
+    // S2: Legacy directory with `.research/state.sqlite3` surfaces explicit error on init, auto, and board.
+    const legacyRoot = makeRoot()
+    mkdirSync(join(legacyRoot, ".research"), { recursive: true })
+    writeFileSync(join(legacyRoot, ".research", "state.sqlite3"), "legacy")
+    const legacyHost = await mountPlugin(legacyRoot)
+    try {
+      const initRes = await legacyHost.rpc.command({ action: "init", sessionID: "ses_leg", directory: legacyRoot, args: { goal: "Should fail" } })
+      expect(initRes.error).toContain("旧版 v0.2.x")
+      const autoRes = await legacyHost.rpc.command({ action: "auto", sessionID: "ses_leg", directory: legacyRoot, args: { goal: "Should fail" } })
+      expect(autoRes.error).toContain("旧版 v0.2.x")
+      const boardRes = await legacyHost.rpc.board({ view: "overview", directory: legacyRoot })
+      expect(boardRes.error).toContain("旧版 v0.2.x")
+      expect(existsSync(join(legacyRoot, ".research", "ledger.sqlite3"))).toBe(false)
+    } finally {
+      await legacyHost.dispose?.()
+    }
+
+    // E2E tool wiring for A3 checks[], B2 knowledge_refs, B1 grounded_in, and A4 retract.
+    const root = makeRoot()
+    const host = await mountPlugin(root)
+    try {
+      await host.rpc.command({ action: "auto", sessionID: "ses_main", directory: root, args: { goal: "Tool-level verifiable claims" } })
+      const pubRes = JSON.parse(
+        (
+          await host.tools.get("research_publish").execute(
+            {
+              status: "complete",
+              summary: "JSON metrics",
+              items: [{ item_id: "m", content: JSON.stringify({ score: 0.91 }), mime: "application/json" }],
+            },
+            { sessionID: "ses_main", messageID: "m1" },
+          )
+        ).content,
+      )
+      const k1 = JSON.parse(
+        (
+          await host.tools.get("research_record").execute(
+            {
+              action: "knowledge",
+              kind: "claim",
+              statement: "Score is ~0.91",
+              evidence_refs: [pubRes.ref],
+              checks: [{ ref: pubRes.ref, path: "/score", op: "approx", value: 0.9, tolerance: 0.02 }],
+            },
+            { sessionID: "ses_main", messageID: "m2" },
+          )
+        ).content,
+      )
+      expect(k1.checks[0].result).toBe("consistent")
+
+      const k2 = JSON.parse(
+        (
+          await host.tools.get("research_record").execute(
+            { action: "knowledge", kind: "claim", statement: "Follow-up grounded on K-001" },
+            { sessionID: "ses_main", messageID: "m3" },
+          )
+        ).content,
+      )
+      await host.tools.get("research_record").execute(
+        { action: "relate", source_ref: `knowledge/${k2.id}@1`, target_ref: `knowledge/${k1.id}@1`, label: "grounded_in" },
+        { sessionID: "ses_main", messageID: "m4" },
+      )
+      const reportPub = JSON.parse(
+        (
+          await host.tools.get("research_publish").execute(
+            {
+              status: "complete",
+              summary: "Bound report",
+              knowledge_refs: [`knowledge/${k1.id}@1`],
+              items: [{ item_id: "report", content: "Report text" }],
+            },
+            { sessionID: "ses_main", messageID: "m5" },
+          )
+        ).content,
+      )
+      expect(reportPub.publication.knowledgeRefs).toEqual([`knowledge/${k1.id}@1`])
+
+      const retracted = JSON.parse(
+        (
+          await host.tools.get("research_record").execute(
+            { action: "revise", ref: `knowledge/${k1.id}@1`, change_kind: "retract", reason: "bug in eval" },
+            { sessionID: "ses_main", messageID: "m6" },
+          )
+        ).content,
+      )
+      expect(retracted.status).toBe("retracted")
+      expect(retracted.affected.knowledge).toContain(`knowledge/${k2.id}@1`)
+      expect(retracted.affected.publications).toContain(`pub/${reportPub.publication.id}`)
     } finally {
       await host.dispose?.()
     }

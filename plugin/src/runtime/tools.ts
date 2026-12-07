@@ -180,13 +180,14 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: "research_publish",
     description:
-      "Freeze workspace files or inline text into immutable SHA-256 artifacts (pub/P-…#item). Optional is_deliverable marks the project deliverable; export_to atomically copies the first item.",
+      "Freeze workspace files or inline text into immutable SHA-256 artifacts (pub/P-…#item). Bind claims via knowledge_refs (top-level or per-item); optional is_deliverable marks the project deliverable; export_to atomically copies the first item.",
     roles: ["main", "node"],
     writes: true,
     parameters: {
       status: { type: "string", required: true, enum: ["complete", "partial"] },
       summary: { type: "string", required: true },
       title: { type: "string" },
+      knowledge_refs: { type: "array", items: { type: "string" }, description: "Knowledge refs (knowledge/K-xxx@rev) supported or reported by this publication" },
       items: {
         type: "array",
         required: true,
@@ -197,6 +198,7 @@ export const TOOLS: readonly ToolDef[] = [
             path: { type: "string", description: "Path relative to workspace (or project root)" },
             content: { type: "string", description: "Inline UTF-8 text content when not publishing an existing file" },
             mime: { type: "string" },
+            knowledge_refs: { type: "array", items: { type: "string" }, description: "Optional knowledge refs bound to this item" },
           },
         },
       },
@@ -207,7 +209,7 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: "research_record",
     description:
-      "Record structured research state: action='knowledge' (new entry), 'revise' (append revision & resolve challenges), 'relate' (supports/challenges/supersedes/depends_on), 'checkpoint' (optimistic versioned state), or 'note'.",
+      "Record verifiable research state: action='knowledge' (with optional JSON field checks[]), 'revise' (with change_kind retract/correct/narrow/reword & downstream impact propagation), 'relate' (grounded_in vs motivated_by + optional review_kind/result/limitations), 'checkpoint', or 'note'.",
     roles: ["main", "node"],
     writes: true,
     parameters: {
@@ -216,12 +218,38 @@ export const TOOLS: readonly ToolDef[] = [
       statement: { type: "string" },
       conditions: { type: "string" },
       evidence_refs: { type: "array", items: { type: "string" } },
+      checks: {
+        type: "array",
+        description: "Optional machine-verifiable JSON field checks (claim/observation only)",
+        items: {
+          type: "object",
+          properties: {
+            ref: { type: "string", required: true, description: "Frozen ref (pub/P-…#item or spec/S-…)" },
+            path: { type: "string", required: true, description: "RFC 6901 JSON Pointer (e.g. /metrics/p95)" },
+            op: { type: "string", required: true, enum: ["eq", "approx", "lt", "le", "gt", "ge"] },
+            value: { description: "Expected scalar value (string, finite number, boolean, or null)" },
+            tolerance: { type: "number", description: "Non-negative tolerance (required when op='approx')" },
+          },
+        },
+      },
       ref: { type: "string", description: "Target knowledge/K-xxx@rev for action='revise'" },
-      status: { type: "string", enum: ["active", "challenged", "superseded"] },
+      status: { type: "string", enum: ["active", "challenged", "superseded", "retracted"] },
+      change_kind: { type: "string", enum: ["retract", "correct", "narrow", "reword"], description: "Change semantics for action='revise'" },
+      affected_scope_mode: { type: "string", enum: ["versions", "none", "unknown"], description: "Which prior versions are invalidated on revise" },
+      affected_scope: { type: "array", items: { type: "string" }, description: "Exact versions (knowledge/K-xxx@rev) when affected_scope_mode='versions'" },
       reason: { type: "string" },
       source_ref: { type: "string" },
       target_ref: { type: "string" },
-      label: { type: "string", enum: ["supports", "challenges", "supersedes", "depends_on"] },
+      label: {
+        type: "string",
+        enum: ["grounded_in", "motivated_by", "answers", "complements", "supports", "challenges", "supersedes", "depends_on"],
+      },
+      review_kind: {
+        type: "string",
+        enum: ["citation_scope", "semantic_inference", "recompute", "reimplementation", "adversarial_test"],
+      },
+      result: { type: "string", enum: ["supports", "challenges", "inconclusive"] },
+      limitations: { type: "array", items: { type: "string" } },
       note: { type: "string" },
       state: { type: "string", description: "Checkpoint state text for action='checkpoint'" },
       expected_version: { type: "number", description: "Optional optimistic lock version for checkpoint" },

@@ -10,8 +10,22 @@ export type TaskStatus = "queued" | "running" | "done" | "blocked" | "failed" | 
 export type SpecialistMode = "research" | "blind"
 export type SpecialistStatus = "starting" | "running" | "completed" | "incomplete" | "cancelled" | "unverified"
 export type KnowledgeKind = "observation" | "claim" | "lesson" | "hypothesis" | "decision" | "open_question"
-export type KnowledgeStatus = "active" | "challenged" | "superseded"
-export type RelationLabel = "supports" | "challenges" | "supersedes" | "depends_on"
+export type KnowledgeStatus = "active" | "challenged" | "superseded" | "retracted"
+export type ChangeKind = "retract" | "correct" | "narrow" | "reword"
+export type AffectedScopeMode = "versions" | "none" | "unknown"
+export type FieldCheckOp = "eq" | "approx" | "lt" | "le" | "gt" | "ge"
+export type FieldCheckVerdict = "consistent" | "inconsistent" | "not_checkable"
+export type RelationLabel =
+  | "grounded_in"
+  | "motivated_by"
+  | "answers"
+  | "complements"
+  | "supports"
+  | "challenges"
+  | "supersedes"
+  | "depends_on"
+export type ReviewKind = "citation_scope" | "semantic_inference" | "recompute" | "reimplementation" | "adversarial_test"
+export type ReviewVerdict = "supports" | "challenges" | "inconclusive"
 export type ConclusionOutcome = "answered" | "partial" | "unresolved"
 export type ReviewStatus = "unreviewed" | "partial" | "reviewed"
 export type PublicationStatus = "complete" | "partial"
@@ -19,6 +33,7 @@ export type PublicationStatus = "complete" | "partial"
 export const SCHEMA_VERSION = 1
 export const LEDGER_DIR = ".research"
 export const LEDGER_FILE = "ledger.sqlite3"
+export const LEGACY_LEDGER_FILE = "state.sqlite3"
 
 export const KNOWLEDGE_KINDS: readonly KnowledgeKind[] = [
   "observation",
@@ -30,11 +45,27 @@ export const KNOWLEDGE_KINDS: readonly KnowledgeKind[] = [
 ]
 
 export const RELATION_LABELS: readonly RelationLabel[] = [
+  "grounded_in",
+  "motivated_by",
+  "answers",
+  "complements",
   "supports",
   "challenges",
   "supersedes",
   "depends_on",
 ]
+
+export const REVIEW_KINDS: readonly ReviewKind[] = [
+  "citation_scope",
+  "semantic_inference",
+  "recompute",
+  "reimplementation",
+  "adversarial_test",
+]
+
+export const REVIEW_VERDICTS: readonly ReviewVerdict[] = ["supports", "challenges", "inconclusive"]
+export const CHANGE_KINDS: readonly ChangeKind[] = ["retract", "correct", "narrow", "reword"]
+export const AFFECTED_SCOPE_MODES: readonly AffectedScopeMode[] = ["versions", "none", "unknown"]
 
 export class ResearchError extends Error {
   readonly code: string
@@ -117,6 +148,27 @@ export interface TaskRow {
   createdAt: string
 }
 
+export interface FieldCheckSpec {
+  ref: string
+  path: string
+  op: FieldCheckOp
+  value: string | number | boolean | null
+  tolerance?: number
+}
+
+export interface FieldCheckResult extends FieldCheckSpec {
+  result: FieldCheckVerdict
+  reason: string | null
+  observed: string | null
+  sha256: string | null
+}
+
+export interface ImpactTrace {
+  from: string
+  changeKind: ChangeKind
+  via: string
+}
+
 export interface PublicationItem {
   pubId: string
   itemId: string
@@ -124,6 +176,7 @@ export interface PublicationItem {
   sha256: string
   bytes: number
   mime: string
+  knowledgeRefs: string[]
 }
 
 export interface PublicationRow {
@@ -135,6 +188,7 @@ export interface PublicationRow {
   title: string | null
   isDeliverable: boolean
   exportedTo: string | null
+  knowledgeRefs: string[]
   items: PublicationItem[]
   createdAt: string
 }
@@ -146,6 +200,9 @@ export interface KnowledgeRow {
   statement: string
   conditions: string | null
   evidenceRefs: string[]
+  checks: FieldCheckResult[]
+  changeKind: ChangeKind | null
+  impactedBy: ImpactTrace[]
   status: KnowledgeStatus
   authorNodeId: string | null
   createdAt: string
@@ -156,6 +213,9 @@ export interface RelationRow {
   sourceRef: string
   targetRef: string
   label: RelationLabel
+  reviewKind: ReviewKind | null
+  reviewResult: ReviewVerdict | null
+  limitations: string[]
   note: string | null
   authorNodeId: string | null
   createdAt: string

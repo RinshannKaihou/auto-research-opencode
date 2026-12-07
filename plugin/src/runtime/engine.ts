@@ -7,6 +7,7 @@
 import { randomUUID } from "node:crypto"
 import { appendObservation, checkBudgetExhausted, formatBudgetText } from "../core/budget"
 import type { ConcludeInput } from "../core/ledger"
+import { findLegacyProjectRoot, legacyLedgerError } from "../core/registry"
 import {
   ResearchError,
   type BudgetLimits,
@@ -94,6 +95,8 @@ export class ResearchEngine {
     if (!this.hub.inScope(directory)) {
       throw new ResearchError("out_of_scope", `请在研究根目录（${this.hub.scope}）建项`)
     }
+    const legacyRoot = findLegacyProjectRoot(directory)
+    if (legacyRoot) throw legacyLedgerError(legacyRoot)
     const ledger = this.hub.openLedger(directory, true)
     const project = ledger.initProject(goal, sessionId, directory, model ?? null)
     this.hub.register(sessionId, directory, "main")
@@ -108,6 +111,8 @@ export class ResearchEngine {
   async auto(sessionId: string | null, directory: string, goal: string, model?: ModelRef): Promise<CommandResult> {
     const existing = this.hub.findLedger(directory)
     if (!existing) {
+      const legacyRoot = findLegacyProjectRoot(directory)
+      if (legacyRoot) throw legacyLedgerError(legacyRoot)
       if (!goal.trim()) throw new ResearchError("goal_required", "当前目录还没有研究项目。用法：/research auto <研究目标>")
       if (!sessionId) throw new ResearchError("session_required", "请先创建一个会话再启动研究")
       await this.init(sessionId, directory, goal, model)

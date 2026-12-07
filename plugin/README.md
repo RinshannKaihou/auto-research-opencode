@@ -18,8 +18,10 @@
 
 ### 关键契约
 
-- **冻结产物与 `export_to`**：`research_publish` 将工作区文件或内联内容按 SHA-256 固化到 `.research/objects/`；支持 `is_deliverable` 标记项目成稿，以及 `export_to` 原子拷贝并校验 SHA-256（账本已提交而导出失败时返回 `export_error` 与已冻结引用）。
-- **单一结项契约**：`research_conclude` 要求必填 `summary`、`final_ref`（必须指向 `status="complete"` 的冻结发布并通过完整性校验）、`outcome`（`answered` / `partial` / `unresolved`）、`gaps` 与 `review`；若仍存在未处置的 `challenged` 异议，禁止以 `answered` 结项。
+- **冻结产物、知识绑定与 `export_to`**：`research_publish` 将工作区文件或内联内容按 SHA-256 固化到 `.research/objects/`，支持顶层与逐条目绑定 `knowledge_refs`（自动固定为 `knowledge/K-xxx@rev`）；支持 `is_deliverable` 标记项目成稿，以及 `export_to` 原子拷贝并校验 SHA-256（账本已提交而导出失败时返回 `export_error` 与已冻结引用）。
+- **可验证主张（字段检查 + 依据/动因关系 + 撤回影响传播）**：`research_record` 在 `knowledge`/`revise` 上支持 RFC 6901 JSON 字段检查 `checks[]`（`eq`/`approx`/`lt`/`le`/`gt`/`ge`）；`relate` 区分依据（`grounded_in`/`depends_on`）与动因（`motivated_by`）并支持结构化审阅字段（`review_kind`/`result`/`limitations`）；`revise` 支持 `retract`/`correct`/`narrow`/`reword` 与跨历史版本反向 BFS 影响传播，自动把下游依赖的活跃知识标为 `challenged` 并返回受影响的发布引用。
+- **单一结项契约**：`research_conclude` 要求必填 `summary`、`final_ref`（必须指向 `status="complete"` 的冻结发布并逐项通过完整性校验）、`outcome`（`answered` / `partial` / `unresolved`）、`gaps` 与 `review`；若仍存在活跃/未核实专家、未处置的 `challenged` 异议（含同 SHA 重发与 `result="challenges"` 审阅关系）、`inconsistent` 字段检查，或终稿绑定了已撤回/已变更主张，均禁止以 `answered` 结项。
+- **旧版账本保护**：若目录存在旧版 `.research/state.sqlite3` 且无新版 `ledger.sqlite3`，初始化、恢复与看板会直接报 `legacy_ledger_detected` 错误，避免静默新建并行数据库。
 - **单轨 `tail` 上下文**：稳定角色/身份/项目块保留在 `system`；易变账本状态、条件 `budget_snapshot`（仅在配置有效执行上限时注入，未配置时彻底省略）和待决异议放入历史之后的临时 `<research_state>` 用户消息，并在最后一条持久历史内容上放置 `ephemeral` 缓存断点（不改写宿主消息数组）。
 - **主协调边界与循环守卫**：主协调禁止写/改文件；同一执行内连续非推进只读/记录步数达 12 步在尾部注入软提醒、达 20 步选择性拦截、连续 4 次被拒触发干净中断并重置推进。
 - **节点内专家安全兜底**：连续 `specialistStallMs`（默认 5 分钟）无流式推进或达到 `specialistTimeoutMs`（默认 60 分钟）绝对上限时中断并做一次 tool-free 补问，绝不将开场进度句归档为完整报告；无法确认退出时记录 `status="unverified"` 与 `exit_verified=false`。

@@ -1,6 +1,6 @@
 # Auto Research · OpenCode V2 自主研究插件（v1 精简架构）
 
-> **当前分支**：`cursor/v1-slim-refactor`（基于 `v0.2.11` 架构重构，生产代码较 `v0.2.11` 缩减 **>75%**，由原 TS + Python 双进程重构为**全 TypeScript / Bun + `bun:sqlite` 单进程**架构）。
+> **当前分支**：`cursor/v1-slim-refactor`（基于 `v0.2.11` 架构重构，生产代码较 `v0.2.11` 缩减 **~74%**，由原 TS + Python 双进程重构为**全 TypeScript / Bun + `bun:sqlite` 单进程**架构）。
 
 给出一个研究目标，插件在 OpenCode V2 里驱动模型自动完成规划、派发、实验、独立专家复核、综合和结项，中间无需反复催促。你可以随时插话指导、暂停或停止；所有节点、冻结材料、知识修订和结论均保存在项目目录 `.research/ledger.sqlite3` 中。
 
@@ -11,7 +11,7 @@
 | `plugin/index.ts` | Server 侧薄入口：注册 10 个研究工具、钩子、事件流与 RPC |
 | `plugin/tui.tsx` | TUI 侧入口：`/research` 命令、状态侧栏/状态条、3 视图看板 |
 | `plugin/rpc.ts` | TUI 与 Server 之间唯一的 3 方法窄 RPC 通道 |
-| `plugin/src/core/` | 单进程核心层：`bun:sqlite` 11 表账本、SHA-256 不可变产物与 `export_to`、4 维预算、只读查询投影、会话登记表 |
+| `plugin/src/core/` | 单进程核心层：`bun:sqlite` 11 表账本、SHA-256 不可变产物与 `export_to`、JSON 字段检查（`checks[]`）、知识撤回/影响传播、4 维预算、只读查询投影、会话登记表与旧库检测 |
 | `plugin/src/runtime/` | 运行时引擎：事件驱动自主循环、单轨 `tail` 上下文、10 个正交工具、角色与循环守卫、只读/盲评专家（含停滞/超时补问与退出核实不变量） |
 | `plugin/src/ui/` | 终端 UI：会话侧栏、弹窗与 3 视图只读看板（`1 概览 / 2 节点 / 3 产物` + Markdown 全屏阅读器） |
 | `plugin/test/` | 按领域组织的单一 Bun 测试套件（核心层、运行时、引擎/专家并发不变量、端到端与看板） |
@@ -80,11 +80,22 @@
 
 详细机制与 10 个模型工具说明见 [plugin/README.md](plugin/README.md)。
 
-## 数据代际说明（v1 断代）
+## 数据代际与 v1 能力边界
 
-- 新项目数据存放在 `<项目>/.research/ledger.sqlite3`（Schema v1，11 张表，WAL 模式）与 `<项目>/.research/objects/`（SHA-256 不可变对象存储），节点工作目录位于 `<项目>/workspaces/X-xxx/`。
-- 全局会话登记表为 `~/.local/share/auto-research-opencode/registry-v1.sqlite3`。
-- 本架构不再内置旧 `schema5`–`16` 与 DSH 0.6.11 原地自动升级逻辑。
+- **存储断代（v1 断代）**：
+  - 新项目数据存放在 `<项目>/.research/ledger.sqlite3`（Schema v1，11 张表，WAL 模式）与 `<项目>/.research/objects/`（SHA-256 不可变对象存储），节点工作目录位于 `<项目>/workspaces/X-xxx/`。
+  - 全局会话登记表为 `~/.local/share/auto-research-opencode/registry-v1.sqlite3`。
+  - 本架构不再内置旧 `schema5`–`16` 与 DSH 0.6.11 原地自动升级逻辑；若目录存在旧版 `.research/state.sqlite3` 且无 `ledger.sqlite3`，插件会拒绝静默新建并明确提示切换目录或离线迁移。
+- **保留的可验证主张核心**：
+  - `research_publish` 支持顶层与逐条目绑定 `knowledge_refs`（固定到精确 `@rev`）；
+  - `research_record(action="knowledge"|"revise")` 支持 RFC 6901 JSON 字段检查 `checks[]`（`eq`/`approx`/`lt`/`le`/`gt`/`ge`），写入时自动核验，存在 `inconsistent` 检查时禁止 `answered` 结项；
+  - `research_record(action="relate")` 区分依据（`grounded_in` / `depends_on`）与动因（`motivated_by`），支持结构化审阅元数据（`review_kind` / `result` / `limitations`）；
+  - `research_record(action="revise")` 支持 `change_kind`（`retract`/`correct`/`narrow`/`reword`）与版本精确影响传播（仅沿 `grounded_in`/`depends_on`/`evidence_refs` 自动将下游活跃主张标为 `challenged`，不沿 `motivated_by` 误传）；绑定已撤回/变更主张的终稿禁止 `answered` 结项。
+- **有意移除的 v0.2.x 复杂子系统**：
+  - 移除独立 Python 后端（`src/auto_research/`）与 132 个 stdio JSONL RPC；
+  - 移除 E3 多路线探索 6 工具子系统（保留轻量 `route_tag` 与 `depends_on`）、evidence-v1 结论草案/自动附录（改为单一必填 `research_conclude` 契约）、`research_snapshot`、`research_consume`、`workspace-probe`、`maintenance_cli` 与 TLA+/TLC 外部脚本（核心专家生命周期不变量转为 `make test` 内置 Bun 并发回归）；
+  - 看板从 6 子视图精简为 3 只读视图（`1 概览 / 2 节点 / 3 产物` + 全屏 Markdown 阅读器，支持整包展开、多文件切换与超长报告分页续读）；
+  - `research_propose` 收归 `main` 专属（节点通过 `open_question` 与 `research_finish` 回报由主协调统一规划），`research_finish.state` 采用 `done | blocked | failed` 三态。完整变更清单见 [CHANGELOG.md](CHANGELOG.md)，`docs/evidence/` 下 `e1-*`/`e3-*` 等目录保留为 v0.2.x 历史里程碑记录。
 
 ## 开发与验证
 

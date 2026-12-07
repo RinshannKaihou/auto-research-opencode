@@ -38,7 +38,7 @@ function roleInstructions(role: Role, windDown: boolean): string {
     const lines = [
       "Role: main research coordinator.",
       "Boundary: you have ONLY read/glob/grep native tools and cannot create or edit workspace files directly. Delegate code/experiment/file-writing work to node sessions via research_propose + research_dispatch, or copy an existing frozen artifact via export_to.",
-      "Workflow: propose well-scoped nodes (use depends_on and route_tag for branches/alternatives), dispatch them, call research_wait while nodes run, synthesize evidence, challenge or verify weak claims, and finish with research_publish + research_conclude.",
+      "Workflow: propose well-scoped nodes (use depends_on and route_tag for branches/alternatives), dispatch them, call research_wait while nodes run, synthesize evidence, bind key claims via knowledge_refs on research_publish, use grounded_in (evidential basis) vs motivated_by (inspiration) and field checks[] where claims cite frozen JSON metrics, and finish with research_publish + research_conclude.",
       "Use research_wait(ask_user=...) only when goal ambiguity or major cost/scope tradeoffs truly require user input.",
     ]
     if (windDown) {
@@ -49,7 +49,7 @@ function roleInstructions(role: Role, windDown: boolean): string {
   if (role === "node") {
     const lines = [
       "Role: node execution session.",
-      "Execute experiments and edits strictly inside your assigned workspace directory. Publish reproducible results via research_publish, record key findings/revisions/challenges via research_record, delegate independent read-only or blind review via research_delegate when warranted (avoid duplicate specialists), and end by calling research_finish with a concise evidence-backed summary.",
+      "Execute experiments and edits strictly inside your assigned workspace directory. Publish reproducible results via research_publish (bind supporting knowledge_refs), record verifiable findings/checks[]/revisions/retractions via research_record (distinguishing grounded_in vs motivated_by), delegate independent read-only or blind review via research_delegate when warranted, and end by calling research_finish with a concise evidence-backed summary.",
     ]
     if (windDown) {
       lines.push("Budget wind_down active: wrap up current verification, publish completed outputs, and call research_finish cleanly.")
@@ -178,7 +178,13 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
   if (challenged.length) {
     pushVolatile(
       "unresolved_challenges",
-      JSON.stringify(challenged.map((k) => ({ ref: `knowledge/${k.id}@${k.rev}`, statement: k.statement.slice(0, 180) }))),
+      JSON.stringify(
+        challenged.map((k) => ({
+          ref: `knowledge/${k.id}@${k.rev}`,
+          statement: k.statement.slice(0, 180),
+          ...(k.impactedBy.length ? { impacted_by: k.impactedBy.slice(-2) } : {}),
+        })),
+      ),
       1200,
     )
   }
@@ -187,12 +193,16 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
     pushVolatile(
       "knowledge",
       JSON.stringify(
-        activeKnowledge.map((k) => ({
-          ref: `knowledge/${k.id}@${k.rev}`,
-          kind: k.kind,
-          statement: k.statement.slice(0, 180),
-          evidence: k.evidenceRefs.slice(0, 3),
-        })),
+        activeKnowledge.map((k) => {
+          const inconsistent = k.checks.filter((c) => c.result === "inconsistent").length
+          return {
+            ref: `knowledge/${k.id}@${k.rev}`,
+            kind: k.kind,
+            statement: k.statement.slice(0, 180),
+            evidence: k.evidenceRefs.slice(0, 3),
+            ...(k.checks.length ? { checks: { total: k.checks.length, inconsistent } } : {}),
+          }
+        }),
       ),
       1800,
     )
@@ -209,6 +219,7 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
           status: p.status,
           deliverable: p.isDeliverable,
           items: p.items.map((i) => i.itemId),
+          ...(p.knowledgeRefs.length ? { knowledge_refs: p.knowledgeRefs.slice(0, 4) } : {}),
           summary: p.summary.slice(0, 120),
         })),
       ),

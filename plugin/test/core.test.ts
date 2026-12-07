@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { exportObject, objectPathFor, readObjectSlice, resolveInside, storeBytes } from "../src/core/artifacts"
 import { computeBudgetSnapshot } from "../src/core/budget"
 import { ResearchLedger } from "../src/core/ledger"
-import { SessionRegistry, findProjectRoot } from "../src/core/registry"
+import { SessionRegistry, findLegacyProjectRoot, findProjectRoot } from "../src/core/registry"
 import { buildBoardNodes, buildBoardOutputs, buildBoardOverview, queryLedger, readSpecialistInput } from "../src/core/query"
 
 const tempDirs: string[] = []
@@ -494,6 +494,239 @@ describe("core ledger, artifacts, budget & query", () => {
           review: { status: "unreviewed", refs: [], limitations: ["none"] },
         }).conclusion.generation,
       ).toBe(2)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("S2 legacy ledger detection + A3 field checks + B1 grounded_in vs motivated_by + B2 knowledge_refs + A4 retraction impact propagation", () => {
+    // S2: Directory containing v0.2.x `.research/state.sqlite3` must refuse silent v1 ledger creation.
+    const legacyDir = makeRoot()
+    mkdirSync(join(legacyDir, ".research"), { recursive: true })
+    writeFileSync(join(legacyDir, ".research", "state.sqlite3"), "legacy")
+    mkdirSync(join(legacyDir, "nested", "dir"), { recursive: true })
+    expect(findLegacyProjectRoot(join(legacyDir, "nested", "dir"))).toBeTruthy()
+    expect(() => new ResearchLedger(legacyDir)).toThrow(/legacy_ledger_detected|旧版 v0\.2\.x/)
+    expect(existsSync(join(legacyDir, ".research", "ledger.sqlite3"))).toBe(false)
+
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Verifiable claims v1", "ses_main", root)
+      ledger.startOrResume("ses_main")
+
+      // Freeze a JSON metrics artifact and a plain text artifact for A3 field checks.
+      const metricsPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Benchmark JSON + notes",
+        items: [
+          {
+            itemId: "metrics",
+            content: JSON.stringify({ metrics: { p95: 42.3, ok: true }, "a/b": [10, 20] }),
+            mime: "application/json",
+          },
+          { itemId: "notes", content: "plain text not json", mime: "text/plain" },
+        ],
+      })
+      const mRef = `pub/${metricsPub.publication.id}#metrics`
+      const nRef = `pub/${metricsPub.publication.id}#notes`
+
+      // A3: validation rejects non-checkable kinds and invalid tolerance/pointer specs.
+      expect(() =>
+        ledger.recordKnowledge("ses_main", {
+          kind: "hypothesis",
+          statement: "Bad kind for checks",
+          checks: [{ ref: mRef, path: "/metrics/p95", op: "eq", value: 42.3 }],
+        }),
+      ).toThrow(/仅 claim \/ observation 支持字段检查/)
+      expect(() =>
+        ledger.recordKnowledge("ses_main", {
+          kind: "claim",
+          statement: "Missing tolerance",
+          checks: [{ ref: mRef, path: "/metrics/p95", op: "approx", value: 42 }],
+        }),
+      ).toThrow(/tolerance_required/)
+      expect(() =>
+        ledger.recordKnowledge("ses_main", {
+          kind: "claim",
+          statement: "Bad pointer",
+          checks: [{ ref: mRef, path: "metrics/p95", op: "eq", value: 42.3 }],
+        }),
+      ).toThrow(/bad_pointer/)
+
+      // A3: consistent, approx, escaped pointer (~1), inconsistent, and not_checkable verdicts.
+      const k1 = ledger.recordKnowledge("ses_main", {
+        kind: "claim",
+        statement: "p95 latency is ~42ms and flag ok=true",
+        evidenceRefs: [mRef],
+        checks: [
+          { ref: mRef, path: "/metrics/p95", op: "approx", value: 42.0, tolerance: 0.5 },
+          { ref: mRef, path: "/metrics/ok", op: "eq", value: true },
+          { ref: mRef, path: "/a~1b/1", op: "ge", value: 20 },
+          { ref: nRef, path: "/x", op: "eq", value: 1 },
+        ],
+      })
+      expect(k1.checks.map((c) => c.result)).toEqual(["consistent", "consistent", "consistent", "not_checkable"])
+
+      const kBad = ledger.recordKnowledge("ses_main", {
+        kind: "observation",
+        statement: "Wrongly claims p95 < 10",
+        evidenceRefs: [mRef],
+        checks: [{ ref: mRef, path: "/metrics/p95", op: "lt", value: 10 }],
+      })
+      expect(kBad.checks[0]?.result).toBe("inconsistent")
+
+      // Inconsistent active field check must block answered conclude.
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Try conclude with inconsistent check",
+          finalRef: mRef,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/字段检查不一致/)
+
+      // Fix kBad with consistent check.
+      const kBadFixed = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kBad.id}@1`,
+        statement: "Corrected: p95 < 50",
+        checks: [{ ref: mRef, path: "/metrics/p95", op: "lt", value: 50 }],
+        changeKind: "reword",
+        reason: "fixed typo",
+      })
+      expect(kBadFixed.checks[0]?.result).toBe("consistent")
+
+      // B1 + A4: grounded_in propagates retraction transitively; motivated_by does NOT propagate!
+      const kGrounded = ledger.recordKnowledge("ses_main", {
+        kind: "claim",
+        statement: "Derived conclusion grounded in K-001",
+      })
+      const kMotivated = ledger.recordKnowledge("ses_main", {
+        kind: "claim",
+        statement: "Separate experiment merely motivated by K-001",
+      })
+      const kHop2 = ledger.recordKnowledge("ses_main", {
+        kind: "decision",
+        statement: "Decision citing grounded K-003",
+        evidenceRefs: [`knowledge/${kGrounded.id}@1`],
+      })
+      ledger.addRelation("ses_main", {
+        sourceRef: `knowledge/${kGrounded.id}@1`,
+        targetRef: `knowledge/${k1.id}@1`,
+        label: "grounded_in",
+      })
+      ledger.addRelation("ses_main", {
+        sourceRef: `knowledge/${kMotivated.id}@1`,
+        targetRef: `knowledge/${k1.id}@1`,
+        label: "motivated_by",
+      })
+
+      // B2: publish report binding knowledge_refs (unversioned normalized to exact @rev).
+      const boundPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Draft bound to K-001 and K-003",
+        knowledgeRefs: [`knowledge/${k1.id}`],
+        items: [{ itemId: "report", content: "Bound report body", knowledgeRefs: [`knowledge/${kGrounded.id}@1`] }],
+      })
+      expect(boundPub.publication.knowledgeRefs).toEqual([`knowledge/${k1.id}@1`])
+      expect(boundPub.publication.items[0]!.knowledgeRefs).toEqual([`knowledge/${kGrounded.id}@1`])
+
+      // A4 R7 validation: retraction cannot declare affected_scope_mode='none' or non-retract changeKind.
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${k1.id}@1`,
+          status: "retracted",
+          affectedScopeMode: "none",
+          reason: "invalid retract",
+        }),
+      ).toThrow(/affected_scope_mode='none'/)
+
+      // Retract K-001@1 => K-003 (grounded_in) and K-005 (2-hop) become challenged; K-004 (motivated_by) stays active!
+      const retracted = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${k1.id}@1`,
+        changeKind: "retract",
+        reason: "benchmark contaminated",
+      })
+      expect(retracted.status).toBe("retracted")
+      expect(retracted.changeKind).toBe("retract")
+      expect(retracted.affected.knowledge).toContain(`knowledge/${kGrounded.id}@1`)
+      expect(retracted.affected.knowledge).toContain(`knowledge/${kHop2.id}@1`)
+      expect(retracted.affected.knowledge).not.toContain(`knowledge/${kMotivated.id}@1`)
+      expect(retracted.affected.publications).toContain(`pub/${boundPub.publication.id}`)
+      expect(ledger.getKnowledge(kGrounded.id)?.status).toBe("challenged")
+      expect(ledger.getKnowledge(kGrounded.id)?.impactedBy[0]?.via).toBe("grounded_in")
+      expect(ledger.getKnowledge(kHop2.id)?.status).toBe("challenged")
+      expect(ledger.getKnowledge(kMotivated.id)?.status).toBe("active")
+
+      // Resolve downstream challenged claims, yet concluding with boundPub (pinning retracted K-001@1) STILL blocks!
+      ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kGrounded.id}@1`,
+        statement: "Re-grounded on clean run",
+        status: "active",
+        reason: "re-evaluated",
+      })
+      ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kHop2.id}@1`,
+        statement: "Updated decision",
+        evidenceRefs: [`knowledge/${kGrounded.id}@2`],
+        status: "active",
+        reason: "updated",
+      })
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Try conclude with pub pinning retracted K-001@1",
+          finalRef: boundPub.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/已撤回\/已变更\/受质疑主张/)
+
+      // B1 structured review relation with reviewResult='challenges' also blocks answered conclude!
+      const cleanPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Clean report bound to K-003@2",
+        knowledgeRefs: [`knowledge/${kGrounded.id}@2`],
+        items: [{ itemId: "report", content: "Clean revised report body" }],
+      })
+      const reviewRel = ledger.addRelation("ses_main", {
+        sourceRef: mRef,
+        targetRef: cleanPub.ref,
+        label: "complements",
+        reviewKind: "recompute",
+        reviewResult: "challenges",
+        limitations: ["single seed"],
+        note: "Recompute disagreed",
+      })
+      expect(reviewRel.reviewKind).toBe("recompute")
+      expect(reviewRel.reviewResult).toBe("challenges")
+      expect(reviewRel.limitations).toEqual(["single seed"])
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Blocked by review_result=challenges",
+          finalRef: cleanPub.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "reviewed", refs: [mRef], limitations: [] },
+        }),
+      ).toThrow(/未处置的异议/)
+
+      // Publishing revised clean report unblocks answered conclude cleanly.
+      const finalPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Final verified report",
+        knowledgeRefs: [`knowledge/${kGrounded.id}@2`],
+        items: [{ itemId: "report", content: "Final verified report after recompute fix" }],
+      })
+      const done = ledger.conclude("ses_main", {
+        summary: "Verified conclusion",
+        finalRef: finalPub.ref,
+        outcome: "answered",
+        gaps: [],
+        review: { status: "reviewed", refs: [mRef], limitations: [] },
+      })
+      expect(done.conclusion.outcome).toBe("answered")
     } finally {
       ledger.close()
     }

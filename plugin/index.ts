@@ -5,6 +5,7 @@
  */
 import { Plugin } from "@opencode/plugin"
 import { buildBoardNodes, buildBoardOutputs, buildBoardOverview, buildSessionStatus, queryLedger } from "./src/core/query"
+import { findLegacyProjectRoot, legacyLedgerError } from "./src/core/registry"
 import type { ModelRef } from "./src/core/types"
 import { ResearchRpc } from "./rpc"
 import { USAGE, errorText } from "./src/runtime/commands"
@@ -412,6 +413,8 @@ export default Plugin.define({
           const sid = input.sessionID ? String(input.sessionID) : null
           const root = (sid ? hub.rootOf(sid) : null) ?? hub.findLedger(dir)?.root ?? null
           if (!root) {
+            const legacyRoot = findLegacyProjectRoot(dir)
+            if (legacyRoot) throw legacyLedgerError(legacyRoot)
             return input.view === "overview"
               ? { project: null, conclusion: null, deliverable: null, challenged: [], openGaps: [], counts: { nodes: 0, running: 0, queued: 0, done: 0, specialists: 0, publications: 0, knowledge: 0 }, budget: null, budgetSnapshot: null }
               : input.view === "nodes"
