@@ -3,10 +3,18 @@
  * - Verifies OpenTUI value imports only appear inside `.tsx` files (OpenCode host requirement).
  * - Verifies 3-view board list flattening for nodes/specialists and publications/knowledge.
  */
-import { describe, expect, test } from "bun:test"
-import { readdirSync, readFileSync, statSync } from "node:fs"
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { flattenNodeItems, flattenOutputItems } from "../src/ui/board/model"
+import { ResearchLedger } from "../src/core/ledger"
+import { queryLedger } from "../src/core/query"
+import { flattenNodeItems, flattenOutputItems, loadMoreReader, loadReaderDocument } from "../src/ui/board/model"
+
+const tempDirs: string[] = []
+afterEach(() => {
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
 
 function walkTs(dir: string): string[] {
   const out: string[] = []
@@ -136,5 +144,50 @@ describe("board views & OpenTUI host safety", () => {
     const boardSrc = readFileSync(join(boardDir, "Board.tsx"), "utf8")
     expect(boardSrc).toContain("ov?.conclusion?.finalRef")
     expect(boardSrc).toContain("ov?.project?.deliverableRef")
+    expect(boardSrc).toContain("loadMoreReader")
+  })
+
+  test("reader resolves whole-publication final_ref to primary item with siblings and paginates reports longer than 256 KB", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ari-v1-board-"))
+    tempDirs.push(root)
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Board reader tests", "ses_main", root)
+      ledger.startOrResume("ses_main")
+      const longTail = "END_OF_LONG_REPORT_MARKER"
+      const longBody = `${"A".repeat(306_000)}${longTail}`
+      const pub = ledger.publish("ses_main", {
+        status: "complete",
+        title: "Long multi-item report",
+        summary: "Main report + appendix",
+        items: [
+          { itemId: "report", content: longBody },
+          { itemId: "data", content: "col1,col2\n1,2\n" },
+        ],
+        isDeliverable: true,
+      })
+      const fetcher = async (ref: string, offset: number, limit: number) => queryLedger(ledger, { ref, offset, limit })
+
+      // P2-6: Opening whole-pub `pub/P-001` resolves to `pub/P-001#report` with real text & siblings list (never blank).
+      const doc = await loadReaderDocument(fetcher, `pub/${pub.publication.id}`)
+      expect(doc.ref).toBe(`pub/${pub.publication.id}#report`)
+      expect(doc.siblings.map((s) => s.ref)).toEqual([
+        `pub/${pub.publication.id}#report`,
+        `pub/${pub.publication.id}#data`,
+      ])
+      expect(doc.text.length).toBeGreaterThan(200_000)
+
+      // P2-7: Long report (>256 KB) preserves nextOffset and loads the remainder via loadMoreReader.
+      expect(doc.totalBytes).toBe(Buffer.byteLength(longBody, "utf8"))
+      expect(doc.nextOffset).not.toBeNull()
+      expect(doc.text.endsWith(longTail)).toBe(false)
+
+      const full = await loadMoreReader(fetcher, doc)
+      expect(full.nextOffset).toBeNull()
+      expect(full.loadedBytes).toBe(full.totalBytes)
+      expect(full.text.endsWith(longTail)).toBe(true)
+    } finally {
+      ledger.close()
+    }
   })
 })

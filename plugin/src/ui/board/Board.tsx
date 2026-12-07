@@ -13,7 +13,14 @@ import { KeyHints, Markdown, boardColors, markdownStyle } from "../theme"
 import { NodesTab } from "./Nodes"
 import { OutputsTab } from "./Outputs"
 import { OverviewTab } from "./Overview"
-import { flattenNodeItems, flattenOutputItems } from "./model"
+import {
+  flattenNodeItems,
+  flattenOutputItems,
+  loadMoreReader,
+  loadReaderDocument,
+  type ReaderDoc,
+  type ReaderSibling,
+} from "./model"
 
 type BoardTab = "overview" | "nodes" | "outputs"
 const TAB_ITEMS: { id: BoardTab; key: string; label: string }[] = [
@@ -42,7 +49,7 @@ export function ResearchBoard(props: {
   const [nodesView, setNodesView] = createSignal<BoardNodesView>({ nodes: [], mainSessionId: null })
   const [outputsView, setOutputsView] = createSignal<BoardOutputsView>({ publications: [], knowledge: [] })
   const [selected, setSelected] = createSignal(0)
-  const [reader, setReader] = createSignal<{ ref: string; title: string; text: string; markdown: boolean } | null>(null)
+  const [reader, setReader] = createSignal<ReaderDoc | null>(null)
   const [error, setError] = createSignal("")
 
   let listBox: ScrollBoxRenderable | undefined
@@ -73,26 +80,35 @@ export function ResearchBoard(props: {
     }
   }
 
-  async function openRef(ref: string, title?: string): Promise<void> {
+  const fetchReaderSlice = (ref: string, offset: number, limit: number) => rpcBoard("read", { ref, offset, limit })
+
+  async function openRef(ref: string, title?: string, siblings: ReaderSibling[] = [], siblingIndex = 0): Promise<void> {
     try {
-      let offset: number | null = 0
-      const parts: string[] = []
-      let path = ref
-      while (offset !== null && parts.join("").length < 256_000) {
-        const res = await rpcBoard("read", { ref, offset, limit: 32_768 })
-        if (res.path) path = res.path
-        parts.push(String(res.text ?? ""))
-        offset = typeof res.nextOffset === "number" ? res.nextOffset : null
-      }
-      setReader({
-        ref,
-        title: title ?? path,
-        text: parts.join(""),
-        markdown: /\.(?:md|markdown)$/i.test(path) || !/\.[a-z0-9]+$/i.test(path),
-      })
+      setError("")
+      const doc = await loadReaderDocument(fetchReaderSlice, ref, title, siblings, siblingIndex)
+      setReader(doc)
     } catch (err) {
       setError(errorText(err))
     }
+  }
+
+  async function loadMore(): Promise<void> {
+    const cur = reader()
+    if (!cur || cur.nextOffset === null) return
+    try {
+      setError("")
+      setReader(await loadMoreReader(fetchReaderSlice, cur))
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }
+
+  function switchSibling(delta: number): void {
+    const cur = reader()
+    if (!cur || cur.siblings.length <= 1) return
+    const nextIdx = (cur.siblingIndex + delta + cur.siblings.length) % cur.siblings.length
+    const next = cur.siblings[nextIdx]!
+    void openRef(next.ref, next.title, cur.siblings, nextIdx)
   }
 
   function switchTab(next: BoardTab) {
@@ -148,12 +164,17 @@ export function ResearchBoard(props: {
       {
         bind: "tab",
         run: () => {
-          if (tab() === "outputs" && !reader()) {
+          if (reader()) {
+            switchSibling(1)
+            return
+          }
+          if (tab() === "outputs") {
             setOutSubtab((cur) => (cur === "materials" ? "knowledge" : "materials"))
             setSelected(0)
           }
         },
       },
+      { bind: "n", run: () => void loadMore() },
       { bind: "up", run: () => move(-1) },
       { bind: "k", run: () => move(-1) },
       { bind: "down", run: () => move(1) },
@@ -201,7 +222,16 @@ export function ResearchBoard(props: {
           </For>
         </text>
         <text fg={c.muted} wrapMode="none">
-          {reader() ? `阅读器 · ${reader()!.ref}` : "只读看板"}
+          {(() => {
+            const r = reader()
+            if (!r) return "只读看板"
+            const sib = r.siblings.length > 1 ? ` [${r.siblingIndex + 1}/${r.siblings.length}]` : ""
+            const more =
+              r.nextOffset !== null
+                ? ` · 已读 ${Math.round(r.loadedBytes / 1024)}/${Math.round((r.totalBytes ?? r.loadedBytes) / 1024)}KB (按 n 续读)`
+                : ""
+            return `阅读器 · ${r.ref}${sib}${more}`
+          })()}
         </text>
       </box>
 
@@ -265,6 +295,8 @@ export function ResearchBoard(props: {
           reader()
             ? [
                 ["↑↓/PgUp/PgDn", "滚动"],
+                ...(reader()!.nextOffset !== null ? ([["n", "加载后续"]] as [string, string][]) : []),
+                ...(reader()!.siblings.length > 1 ? ([["Tab", "切换文件"]] as [string, string][]) : []),
                 ["Esc", "返回列表"],
               ]
             : tab() === "outputs"

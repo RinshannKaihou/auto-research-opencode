@@ -55,6 +55,7 @@ async function mountPlugin(root: string, opts: Record<string, unknown> = {}) {
   const created: any[] = []
   const transcripts = new Map<string, any[]>()
   const locations = new Map<string, string>()
+  const sessionUsage = new Map<string, { cost?: number; tokens?: any }>()
   const changed: string[] = []
   let rpcHandlers: any
 
@@ -86,6 +87,7 @@ async function mountPlugin(root: string, opts: Record<string, unknown> = {}) {
       get: async ({ sessionID }: { sessionID: string }) => ({
         id: sessionID,
         location: { directory: locations.get(sessionID) ?? root },
+        ...(sessionUsage.get(sessionID) ?? {}),
       }),
       create: async (input: any) => {
         const id = input.id ?? `ses_child_${created.length + 1}`
@@ -117,7 +119,7 @@ async function mountPlugin(root: string, opts: Record<string, unknown> = {}) {
 
   const dispose = await plugin.setup(ctx)
   const flush = () => new Promise((r) => setTimeout(r, 25))
-  return { dispose, tools, hooks, events, synthetics, created, locations, changed, rpc: rpcHandlers, flush }
+  return { dispose, tools, hooks, events, synthetics, created, locations, sessionUsage, changed, rpc: rpcHandlers, flush }
 }
 
 describe("plugin/index.ts end-to-end", () => {
@@ -343,6 +345,101 @@ describe("plugin/index.ts end-to-end", () => {
       expect(ov.budget.usedCost).toBeCloseTo(2.0, 6)
       expect(ov.project.state).toBe("paused")
       expect(ov.project.pauseReason).toBe("budget_exhausted")
+    } finally {
+      await host.dispose?.()
+    }
+  })
+
+  test("excludes pre-existing chat cost via persisted baseline across plugin reload and ignores unrelated tool.failed for background shell", async () => {
+    const root = makeRoot()
+    let host = await mountPlugin(root)
+    try {
+      // P1-5: Chat already accrued $2.00 before creating a research project.
+      host.sessionUsage.set("ses_main", { cost: 2.0, tokens: { input: 2000, output: 500 } })
+      host.events.push({
+        type: "session.usage.updated",
+        id: "ev_pre_chat",
+        data: { sessionID: "ses_main", tokens: { input: 2000, output: 500 }, cost: 2.0 },
+      })
+      await host.flush()
+
+      await host.rpc.command({ action: "init", sessionID: "ses_main", directory: root, args: { goal: "Existing chat baseline" } })
+      await host.rpc.command({
+        action: "budget",
+        sessionID: "ses_main",
+        directory: root,
+        args: { limit: "cost", value: "1", reason: "one dollar research budget" },
+      })
+      await host.rpc.command({ action: "auto", sessionID: "ses_main", directory: root, args: {} })
+
+      // Research turn adds $0.10 => cumulative host session total is $2.10, budget must only charge $0.10!
+      host.sessionUsage.set("ses_main", { cost: 2.1, tokens: { input: 2100, output: 550 } })
+      host.events.push({
+        type: "session.usage.updated",
+        id: "ev_post_1",
+        data: { sessionID: "ses_main", tokens: { input: 2100, output: 550 }, cost: 2.1 },
+      })
+      await host.flush()
+
+      let ov = await host.rpc.board({ view: "overview", directory: root })
+      expect(ov.budget.usedCost).toBeCloseTo(0.1, 6)
+      expect(ov.budget.usedTokens).toBe(150)
+      expect(ov.project.state).toBe("running")
+
+      // Reload plugin instance (also exercises P2-1 ledger reopen on Bun 1.3.10): persisted watermark prevents double counting!
+      await host.dispose?.()
+      host = await mountPlugin(root)
+      host.sessionUsage.set("ses_main", { cost: 2.1, tokens: { input: 2100, output: 550 } })
+      host.events.push({
+        type: "session.usage.updated",
+        id: "ev_reload_same",
+        data: { sessionID: "ses_main", tokens: { input: 2100, output: 550 }, cost: 2.1 },
+      })
+      await host.flush()
+      ov = await host.rpc.board({ view: "overview", directory: root })
+      expect(ov.budget.usedCost).toBeCloseTo(0.1, 6)
+
+      host.events.push({
+        type: "session.usage.updated",
+        id: "ev_reload_plus",
+        data: { sessionID: "ses_main", tokens: { input: 2200, output: 600 }, cost: 2.35 },
+      })
+      await host.flush()
+      ov = await host.rpc.board({ view: "overview", directory: root })
+      expect(ov.budget.usedCost).toBeCloseTo(0.35, 6)
+      expect(ov.project.state).toBe("running")
+
+      // P2-2: Unrelated tool failure must NOT clear an active background shell tracked on the node task.
+      await host.tools.get("research_propose").execute({ question: "Run bg shell" }, { sessionID: "ses_main", messageID: "m1" })
+      await host.tools.get("research_dispatch").execute({ node_id: "X-001" }, { sessionID: "ses_main", messageID: "m2" })
+      const nodeSid = host.created[0].id
+      await host.hooks.get("tool.execute.before")!({ sessionID: nodeSid, tool: "shell", id: "call_sh_1" })
+      host.hooks.get("tool.execute.after")!({
+        sessionID: nodeSid,
+        tool: "shell",
+        id: "call_sh_1",
+        status: "completed",
+        result: { metadata: { status: "running", shellID: "sh_live_1" } },
+      })
+      // An unrelated `read` tool fails with a different call ID.
+      host.events.push({ type: "session.tool.failed", id: "ev_read_fail", data: { sessionID: nodeSid, id: "call_read_unrelated" } })
+      await host.flush()
+
+      const beforeIdle = host.synthetics.length
+      host.events.push({ type: "session.execution.succeeded", id: "ev_node_idle", data: { sessionID: nodeSid } })
+      await host.flush()
+      // Still waiting for sh_live_1 => must NOT auto-continue prematurely.
+      expect(host.synthetics.length).toBe(beforeIdle)
+
+      // Real shell completion wakes node.
+      host.events.push({
+        type: "session.inbox.enqueued",
+        id: "ev_sh_done",
+        data: { sessionID: nodeSid, item: { payload: { metadata: { source: "shell", shellID: "sh_live_1" } } } },
+      })
+      await host.flush()
+      expect(host.synthetics.length).toBe(beforeIdle + 1)
+      expect(host.synthetics.at(-1).sessionID).toBe(nodeSid)
     } finally {
       await host.dispose?.()
     }

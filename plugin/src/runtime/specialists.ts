@@ -305,9 +305,26 @@ export class Specialists {
     return task
   }
 
+  async reconcileUnverified(root: string, nodeId?: string): Promise<void> {
+    const ledger = this.hub.openLedger(root)
+    const unverified = ledger.listUnverifiedSpecialists(nodeId)
+    let changed = false
+    for (const spec of unverified) {
+      if (!spec.sessionId) {
+        if (ledger.markSpecialistExitVerified(spec.id)) changed = true
+        continue
+      }
+      if (!(await this.childBusy(spec.sessionId)) && ledger.markSpecialistExitVerified(spec.id)) {
+        changed = true
+      }
+    }
+    if (changed) this.hub.notifyChanged(root)
+  }
+
   async delegate(parent: string, task: SpecialistTask, signal?: AbortSignal): Promise<Record<string, unknown>> {
     this.validateTask(task)
     const { ledger, entry } = this.hub.ledgerForSession(parent)
+    await this.reconcileUnverified(entry.root, entry.nodeId ?? undefined)
     const tools = specialistTools(task)
     const spec = ledger.createSpecialist(parent, {
       label: task.label,
@@ -326,6 +343,7 @@ export class Specialists {
     }
     tasks.forEach((t, i) => this.validateTask(t, `tasks[${i}].`))
     const { ledger, entry } = this.hub.ledgerForSession(parent)
+    await this.reconcileUnverified(entry.root, entry.nodeId ?? undefined)
     const reserved: { id: string; tools: readonly string[] }[] = []
     try {
       for (const task of tasks) {
@@ -673,6 +691,14 @@ export class Specialists {
   async interruptActive(root: string): Promise<void> {
     const ledger = this.hub.openLedger(root)
     const active = ledger.listActiveSpecialists()
-    await Promise.all(active.map((s) => (s.sessionId ? this.host.interrupt(s.sessionId).catch(() => {}) : Promise.resolve())))
+    await Promise.all(
+      active.map(async (s) => {
+        if (!s.sessionId) return
+        await this.host.interrupt(s.sessionId).catch(() => {})
+        if (s.status === "unverified" && !(await this.childBusy(s.sessionId))) {
+          ledger.markSpecialistExitVerified(s.id)
+        }
+      }),
+    )
   }
 }

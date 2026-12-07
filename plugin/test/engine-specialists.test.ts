@@ -548,4 +548,203 @@ describe("autonomous engine, hooks, and TLA-safe specialists", () => {
       hub.closeAll()
     }
   })
+
+  test("round-2 runtime invariants: cold restart resumes main, pause during create reverts slot, send failure is retryable, wait satisfied during pause wakes main, unverified specialists hold fanout & stop", async () => {
+    // P1-1: Cold restart clears main active_exec so subsequent /research auto actually dispatches a turn.
+    {
+      const root = makeRoot()
+      const reg = join(root, "reg.sqlite3")
+      const host1 = makeFakeHost()
+      const hub1 = new StoreHub(root, reg)
+      const engine1 = new ResearchEngine(hub1, host1, 1)
+      await engine1.auto("ses_main", root, "Cold restart main exec")
+      engine1.onExecutionStarted("ses_main", "exec_before_crash")
+      engine1.dispose()
+      hub1.closeAll()
+
+      const host2 = makeFakeHost()
+      const hub2 = new StoreHub(root, reg)
+      const engine2 = new ResearchEngine(hub2, host2, 1)
+      try {
+        engine2.recoverColdStart()
+        const ledger = hub2.openLedger(root)
+        expect(ledger.getSession("ses_main")?.activeExec).toBeNull()
+        expect(ledger.getSession("ses_main")?.pauseReason).toBe("host_restarted")
+        await engine2.auto("ses_main", root, "")
+        expect(ledger.getProject()?.state).toBe("running")
+        expect(host2.synthetics.filter((s) => s.sessionID === "ses_main" && s.resume).length).toBe(1)
+      } finally {
+        engine2.dispose()
+        hub2.closeAll()
+      }
+    }
+
+    // P1-2: Soft pause while host.create is in flight reverts unbound task to queued so slot is not leaked.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        await engine.auto("ses_main", root, "Pause during create")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Slow create node" })
+        let releaseCreate!: () => void
+        const origCreate = host.create.bind(host)
+        let firstCreate = true
+        host.create = async (title, dir, model, perms) => {
+          if (firstCreate) {
+            firstCreate = false
+            await new Promise<void>((r) => (releaseCreate = r))
+          }
+          return origCreate(title, dir, model, perms)
+        }
+        const dispatchPromise = engine.dispatch("ses_main", n1.id)
+        await new Promise((r) => setTimeout(r, 10))
+        await engine.pause("ses_main", root)
+        releaseCreate()
+        await dispatchPromise
+
+        // Task must be reverted back to queued (sessionId=null), NOT stuck running.
+        expect(ledger.getTask("T-001")?.status).toBe("queued")
+        expect(ledger.getTask("T-001")?.sessionId).toBeNull()
+
+        // Resuming immediately claims and launches T-001 with a real session.
+        await engine.auto("ses_main", root, "")
+        expect(ledger.getTask("T-001")?.status).toBe("running")
+        expect(ledger.getTask("T-001")?.sessionId).toBeTruthy()
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // P1-3: Kickoff synthetic failure reports explicit error, pauses as send_failed, and retries cleanly on next auto.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        let failSend = true
+        const origSyn = host.synthetic.bind(host)
+        host.synthetic = async (sid, text, label, resume, msgID) => {
+          if (failSend) throw new Error("host unreachable")
+          return origSyn(sid, text, label, resume, msgID)
+        }
+        await expect(engine.auto("ses_main", root, "Retryable kickoff")).rejects.toThrow(/提交推进轮次失败/)
+        const ledger = hub.openLedger(root)
+        expect(ledger.getProject()?.state).toBe("paused")
+        expect(ledger.getProject()?.pauseReason).toBe("send_failed")
+        expect(ledger.getSession("ses_main")?.pauseReason).toBe("send_failed")
+        expect(ledger.getBudget().usedTurns).toBe(0)
+
+        failSend = false
+        const res = await engine.auto("ses_main", root, "")
+        expect(res.message).toContain("已恢复自主研究")
+        expect(ledger.getProject()?.state).toBe("running")
+        expect(host.synthetics.filter((s) => s.sessionID === "ses_main" && s.resume).length).toBe(1)
+        expect(host.synthetics.at(-1)?.text).toContain("Retryable kickoff")
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // P1-4: Targeted wait target finishes during pause while another node stays running => resume wakes main.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 2)
+      try {
+        await engine.auto("ses_main", root, "Wait target finishes while paused")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Node 1" })
+        const n2 = ledger.proposeNode("ses_main", { question: "Node 2" })
+        const d1: any = await engine.dispatch("ses_main", n1.id)
+        await engine.dispatch("ses_main", n2.id)
+        const node1Sid = host.created[0]!.id
+        const node2Sid = host.created[1]!.id
+        engine.onExecutionStarted(node2Sid, "exec_n2_live")
+
+        await engine.wait("ses_main", { taskIds: [d1.task_id] })
+        await engine.pause("ses_main", root)
+        await engine.finishNode(node1Sid, { state: "done", summary: "T-001 done during pause" })
+        await engine.onExecutionEnded(node1Sid, "succeeded")
+        expect(ledger.getSession("ses_main")?.pauseReason).toBe("wait")
+
+        const beforeResume = host.synthetics.length
+        await engine.auto("ses_main", root, "")
+        expect(ledger.getSession("ses_main")?.pauseReason).toBeNull()
+        expect(ledger.getSession("ses_main")?.waiting).toEqual([])
+        const woken = host.synthetics.slice(beforeResume).find((s) => s.sessionID === "ses_main" && s.resume)
+        expect(woken).toBeTruthy()
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // P1-6: Unverified specialist still counts toward fanout and stop interrupt until host confirms idle.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      let sp!: Specialists
+      const engine = new ResearchEngine(hub, host, 1, (r) => sp.interruptActive(r))
+      sp = new Specialists(hub, host, () => undefined, 1, 5_000, 20, 30, 30)
+      try {
+        await engine.auto("ses_main", root, "Unverified specialist fanout & stop")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Runaway specialist" })
+        const { task } = ledger.dispatchNode("ses_main", n1.id)
+        ledger.claimQueuedTasks(1)
+        ledger.bindTaskSession(task.id, "ses_n1", root)
+        hub.register("ses_n1", root, "node", n1.id, task.id)
+
+        // First specialist hangs and ignores interrupt => unverified with child still busy.
+        let child1 = ""
+        const origCreate = host.create.bind(host)
+        host.create = async (title, dir, model, perms) => {
+          const id = await origCreate(title, dir, model, perms)
+          if (!child1) {
+            child1 = id
+            host.busySessions.add(id)
+          }
+          return id
+        }
+        host.interrupt = async (sid) => {
+          host.interrupted.push(sid)
+          return false
+        }
+        const firstRes: any = await sp.delegate("ses_n1", { label: "runaway", question: "Hang forever" })
+        expect(firstRes.status).toBe("unverified")
+        expect(firstRes.exit_verified).toBe(false)
+
+        // Fanout=1 must reject a second specialist while child1 is still busy.
+        await expect(sp.delegate("ses_n1", { label: "second", question: "Should block" })).rejects.toThrow(/并发专家已达上限/)
+
+        // /research stop must include unverified child1 in interrupt list.
+        const beforeInterrupts = host.interrupted.length
+        await engine.stop("ses_main", root)
+        expect(host.interrupted.slice(beforeInterrupts)).toContain(child1)
+
+        // Once host confirms child1 is no longer busy, reconciliation frees the slot.
+        host.busySessions.delete(child1)
+        await engine.auto("ses_main", root, "Reopen after child1 exited")
+        const n2 = ledger.proposeNode("ses_main", { question: "New node" })
+        const { task: t2 } = ledger.dispatchNode("ses_main", n2.id)
+        ledger.claimQueuedTasks(1)
+        ledger.bindTaskSession(t2.id, "ses_n2", root)
+        hub.register("ses_n2", root, "node", n2.id, t2.id)
+        await sp.reconcileUnverified(root, n1.id)
+        expect(ledger.getSpecialist(firstRes.task_id)?.exitVerified).toBe(true)
+        expect(ledger.listActiveSpecialists().length).toBe(0)
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+  })
 })

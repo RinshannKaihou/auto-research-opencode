@@ -179,28 +179,43 @@ export function verifyObject(root: string, sha256: string): Buffer {
   return data
 }
 
+function assertNotReservedPath(root: string, candidatePath: string, allowRoot: boolean, originalTarget: string): string {
+  const rel = relative(canonicalPath(root), candidatePath)
+  if (!rel) {
+    if (!allowRoot) {
+      throw new ResearchError("invalid_export_path", `Cannot export inside root: ${originalTarget}`)
+    }
+    return rel
+  }
+  const firstSegment = rel.split(sep)[0]
+  if (firstSegment === LEDGER_DIR || firstSegment === ".git") {
+    throw new ResearchError("invalid_export_path", `Cannot export inside ${firstSegment}: ${originalTarget}`)
+  }
+  return rel
+}
+
 /** Atomically export a verified frozen object to a relative path inside the project root (not inside `.research/` or `.git/`). */
 export function exportObject(root: string, ref: string, sha256: string, targetRelPath: string): ExportResult {
   if (!targetRelPath || isAbsolute(targetRelPath)) {
     throw new ResearchError("invalid_export_path", `export_to must be a relative path inside project root: ${targetRelPath}`)
   }
   const target = resolveInside(root, targetRelPath)
-  const relFromRoot = relative(canonicalPath(root), target)
-  const firstSegment = relFromRoot.split(sep)[0]
-  if (!relFromRoot || firstSegment === LEDGER_DIR || firstSegment === ".git") {
-    throw new ResearchError("invalid_export_path", `Cannot export inside ${firstSegment || "root"}: ${targetRelPath}`)
-  }
-  // Verify the nearest existing ancestor directory stays inside root before creating subdirectories.
+  const relFromRoot = assertNotReservedPath(root, target, false, targetRelPath)
+  // Verify the nearest existing ancestor directory stays inside root and outside reserved dirs before creating subdirectories.
   let ancestor = dirname(target)
   while (!existsSync(ancestor)) {
     const parent = dirname(ancestor)
     if (parent === ancestor) break
     ancestor = parent
   }
-  resolveInside(root, canonicalPath(ancestor))
+  const realAncestor = canonicalPath(ancestor)
+  resolveInside(root, realAncestor)
+  assertNotReservedPath(root, realAncestor, true, targetRelPath)
   const data = verifyObject(root, sha256)
   mkdirSync(dirname(target), { recursive: true })
-  resolveInside(root, canonicalPath(dirname(target)))
+  const realParent = canonicalPath(dirname(target))
+  resolveInside(root, realParent)
+  assertNotReservedPath(root, realParent, true, targetRelPath)
   const tmp = `${target}.tmp.${randomUUID()}`
   try {
     writeFileSync(tmp, data)

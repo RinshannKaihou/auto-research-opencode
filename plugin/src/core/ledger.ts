@@ -279,7 +279,7 @@ export class ResearchLedger {
       return
     }
     if (options.create !== false) mkdirSync(dirname(this.dbPath), { recursive: true })
-    this.db = new Database(this.dbPath, { create: options.create !== false })
+    this.db = new Database(this.dbPath, { readwrite: true, create: options.create !== false })
     this.db.exec(SCHEMA_SQL)
     const ver = this.db.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string } | null
     if (!ver) {
@@ -412,13 +412,14 @@ export class ResearchLedger {
       }
 
       const nextModel = options.model ?? project.model
+      const nextDeliverableRef = mode === "reopened" ? null : project.deliverableRef
       this.db
         .query(
           `UPDATE project SET state = 'running', generation = ?, pause_reason = NULL,
              pending_question = NULL, pending_options_json = '[]',
-             model_json = ?, updated_at = ? WHERE id = 1`,
+             deliverable_ref = ?, model_json = ?, updated_at = ? WHERE id = 1`,
         )
-        .run(generation, nextModel ? JSON.stringify(nextModel) : null, now)
+        .run(generation, nextDeliverableRef, nextModel ? JSON.stringify(nextModel) : null, now)
 
       const resumedSessions: string[] = []
       let mainNeedsTurn = mode !== "resumed"
@@ -517,11 +518,26 @@ export class ResearchLedger {
       }[]
       const pausedTasks: string[] = []
       for (const t of runningTasks) {
-        this.db.query("UPDATE tasks SET status = 'paused', shell_id = NULL, shell_call_id = NULL WHERE id = ?").run(t.id)
         if (t.session_id) {
-          this.db.query("UPDATE sessions SET pause_reason = 'host_restarted', active_exec = NULL, updated_at = ? WHERE session_id = ?").run(now, t.session_id)
+          this.db.query("UPDATE tasks SET status = 'paused', shell_id = NULL, shell_call_id = NULL WHERE id = ?").run(t.id)
+          this.db
+            .query("UPDATE sessions SET pause_reason = 'host_restarted', active_exec = NULL, updated_at = ? WHERE session_id = ?")
+            .run(now, t.session_id)
+          pausedTasks.push(t.id)
+        } else {
+          // Process exited while host.create was still in flight: return unstarted task to queue.
+          this.db
+            .query("UPDATE tasks SET status = 'queued', started_at = NULL, shell_id = NULL, shell_call_id = NULL WHERE id = ?")
+            .run(t.id)
+          this.db.query("UPDATE nodes SET status = 'queued', updated_at = ? WHERE id = ?").run(now, t.node_id)
         }
-        pausedTasks.push(t.id)
+      }
+      // No execution from the previous host process can still be running after a cold restart.
+      this.db.query("UPDATE sessions SET active_exec = NULL, updated_at = ? WHERE active_exec IS NOT NULL").run(now)
+      if (pausedProject) {
+        this.db
+          .query("UPDATE sessions SET pause_reason = 'host_restarted', updated_at = ? WHERE role = 'main' AND pause_reason IS NULL")
+          .run(now)
       }
       const activeSpecs = this.db
         .query("SELECT id FROM specialists WHERE status IN ('starting', 'running')")
@@ -845,6 +861,7 @@ export class ResearchLedger {
       if (!task) throw new ResearchError("task_not_found", `任务不存在：${taskId}`)
       this.db.query("UPDATE tasks SET session_id = ? WHERE id = ?").run(sessionId, taskId)
       this.registerSessionInTx(sessionId, "node", task.nodeId, taskId, directory)
+      if (!this.getUsageWatermark(sessionId)) this.setUsageWatermark(sessionId, 0, 0)
       return this.getTask(taskId)!
     })
   }
@@ -940,17 +957,26 @@ export class ResearchLedger {
   setTaskShell(sessionId: string, callId: string, shellId: string | null): void {
     const sess = this.getSession(sessionId)
     if (!sess?.taskId) return
+    const task = this.getTask(sess.taskId)
+    if (!task) return
+    // Do not clobber an active background shell when another shell tool starts.
+    if (shellId === null && task.shellId) return
     this.db.query("UPDATE tasks SET shell_call_id = ?, shell_id = ? WHERE id = ?").run(callId, shellId, sess.taskId)
   }
 
-  clearTaskShell(sessionId: string, shellId?: string): boolean {
+  clearTaskShell(sessionId: string, match?: string | { shellId?: string; callId?: string }): boolean {
     const sess = this.getSession(sessionId)
     if (!sess?.taskId) return false
     const task = this.getTask(sess.taskId)
     if (!task) return false
-    if (shellId !== undefined) {
-      if (!task.shellId || task.shellId !== shellId) return false
+    const opts = typeof match === "string" ? { shellId: match } : match
+    if (opts?.shellId !== undefined) {
+      if (!task.shellId || task.shellId !== opts.shellId) return false
     }
+    if (opts?.callId !== undefined) {
+      if (!opts.callId || !task.shellCallId || task.shellCallId !== opts.callId) return false
+    }
+    if (!task.shellId && !task.shellCallId) return false
     this.db.query("UPDATE tasks SET shell_id = NULL, shell_call_id = NULL WHERE id = ?").run(task.id)
     return true
   }
@@ -1337,8 +1363,37 @@ export class ResearchLedger {
 
   listActiveSpecialists(): SpecialistRow[] {
     return (
-      this.db.query("SELECT * FROM specialists WHERE status IN ('starting', 'running') ORDER BY created_at ASC").all() as any[]
+      this.db
+        .query(
+          "SELECT * FROM specialists WHERE status IN ('starting', 'running') OR (status = 'unverified' AND exit_verified = 0) ORDER BY created_at ASC",
+        )
+        .all() as any[]
     ).map((r) => this.mapSpecialist(r))
+  }
+
+  listUnverifiedSpecialists(nodeId?: string): SpecialistRow[] {
+    const rows = nodeId
+      ? (this.db
+          .query("SELECT * FROM specialists WHERE node_id = ? AND status = 'unverified' AND exit_verified = 0 ORDER BY created_at ASC")
+          .all(nodeId) as any[])
+      : (this.db
+          .query("SELECT * FROM specialists WHERE status = 'unverified' AND exit_verified = 0 ORDER BY created_at ASC")
+          .all() as any[])
+    return rows.map((r) => this.mapSpecialist(r))
+  }
+
+  markSpecialistExitVerified(specialistId: string): boolean {
+    const res = this.db
+      .query("UPDATE specialists SET exit_verified = 1 WHERE id = ? AND status = 'unverified' AND exit_verified = 0")
+      .run(specialistId)
+    return res.changes > 0
+  }
+
+  markSpecialistExitVerifiedBySession(sessionId: string): boolean {
+    const res = this.db
+      .query("UPDATE specialists SET exit_verified = 1 WHERE session_id = ? AND status = 'unverified' AND exit_verified = 0")
+      .run(sessionId)
+    return res.changes > 0
   }
 
   createSpecialist(
@@ -1360,7 +1415,9 @@ export class ResearchLedger {
       }
       const activeCount = (
         this.db
-          .query("SELECT COUNT(*) as c FROM specialists WHERE node_id = ? AND status IN ('starting', 'running')")
+          .query(
+            "SELECT COUNT(*) as c FROM specialists WHERE node_id = ? AND (status IN ('starting', 'running') OR (status = 'unverified' AND exit_verified = 0))",
+          )
           .get(parent.nodeId) as { c: number }
       ).c
       if (activeCount >= input.fanoutLimit) {
@@ -1410,6 +1467,7 @@ export class ResearchLedger {
         .query("UPDATE specialists SET session_id = ?, status = 'running' WHERE id = ?")
         .run(childSessionId, specialistId)
       this.registerSessionInTx(childSessionId, "specialist", spec.nodeId, specialistId, directory)
+      if (!this.getUsageWatermark(childSessionId)) this.setUsageWatermark(childSessionId, 0, 0)
       return this.getSpecialist(specialistId)!
     })
   }
@@ -1465,10 +1523,15 @@ export class ResearchLedger {
       const pub = this.getPublication(parsed.id)
       if (!pub) throw new ResearchError("ref_not_found", `发布不存在：${ref}`)
       if (!pub.items.length) throw new ResearchError("ref_empty", `发布 ${parsed.id} 不包含任何文件条目`)
-      const item = parsed.itemId ? pub.items.find((i) => i.itemId === parsed.itemId) : pub.items[0]
-      if (!item) throw new ResearchError("ref_not_found", `发布条目不存在：${ref}`)
-      verifyObject(this.root, item.sha256)
-      return { sha256: item.sha256, relPath: item.relPath, itemId: item.itemId, pub }
+      if (parsed.itemId) {
+        const item = pub.items.find((i) => i.itemId === parsed.itemId)
+        if (!item) throw new ResearchError("ref_not_found", `发布条目不存在：${ref}`)
+        verifyObject(this.root, item.sha256)
+        return { sha256: item.sha256, relPath: item.relPath, itemId: item.itemId, pub }
+      }
+      for (const item of pub.items) verifyObject(this.root, item.sha256)
+      const primary = pub.items[0]!
+      return { sha256: primary.sha256, relPath: primary.relPath, itemId: primary.itemId, pub }
     }
     if (parsed.kind === "spec") {
       const spec = this.getSpecialist(parsed.id)
@@ -1518,10 +1581,27 @@ export class ResearchLedger {
         const challengedKnowledge = this.listLatestKnowledge({ status: "challenged" })
         const pub = resolvedFinal.pub!
         const parsedFinal = parseRef(input.finalRef)
+        const finalItems = parsedFinal.itemId ? pub.items.filter((i) => i.itemId === parsedFinal.itemId) : pub.items
+        const finalShas = [...new Set(finalItems.map((i) => i.sha256))]
         const challengeTargets = new Set<string>([input.finalRef.trim(), `pub/${pub.id}`])
-        if (resolvedFinal.itemId) challengeTargets.add(`pub/${pub.id}#${resolvedFinal.itemId}`)
-        if (!parsedFinal.itemId) {
-          for (const item of pub.items) challengeTargets.add(`pub/${pub.id}#${item.itemId}`)
+        for (const item of finalItems) challengeTargets.add(`pub/${pub.id}#${item.itemId}`)
+        if (finalShas.length) {
+          const shaPlaceholders = finalShas.map(() => "?").join(",")
+          const matchingItems = this.db
+            .query(`SELECT pub_id, item_id, sha256 FROM publication_items WHERE sha256 IN (${shaPlaceholders})`)
+            .all(...finalShas) as { pub_id: string; item_id: string; sha256: string }[]
+          const candidatePubIds = new Set<string>()
+          for (const row of matchingItems) {
+            challengeTargets.add(`pub/${row.pub_id}#${row.item_id}`)
+            candidatePubIds.add(row.pub_id)
+          }
+          // Inherit whole-pub challenges when a challenged publication's primary item SHA is republished unchanged.
+          for (const pid of candidatePubIds) {
+            const oldItems = this.loadPubItems(pid)
+            if (oldItems.length && finalShas.includes(oldItems[0]!.sha256)) {
+              challengeTargets.add(`pub/${pid}`)
+            }
+          }
         }
         const targetList = [...challengeTargets]
         const placeholders = targetList.map(() => "?").join(",")
@@ -1598,6 +1678,22 @@ export class ResearchLedger {
   }
 
   // ---------- Budgets & Events ----------
+
+  getUsageWatermark(sessionId: string): { tokens: number; cost: number } | null {
+    const row = this.db.query("SELECT value FROM meta WHERE key = ?").get(`usage_watermark:${sessionId}`) as { value: string } | null
+    if (!row) return null
+    const parsed = parseJson<{ tokens?: number; cost?: number }>(row.value, {})
+    return {
+      tokens: typeof parsed.tokens === "number" && Number.isFinite(parsed.tokens) ? parsed.tokens : 0,
+      cost: typeof parsed.cost === "number" && Number.isFinite(parsed.cost) ? parsed.cost : 0,
+    }
+  }
+
+  setUsageWatermark(sessionId: string, tokens: number, cost: number): void {
+    this.db
+      .query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(`usage_watermark:${sessionId}`, JSON.stringify({ tokens, cost }))
+  }
 
   getBudget(): BudgetState {
     const row = this.db.query("SELECT * FROM budgets WHERE id = 1").get() as any

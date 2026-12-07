@@ -77,7 +77,7 @@ export default Plugin.define({
     const hub = new StoreHub(ctx.location.directory, options.registryPath, (root) => emitChanged(root))
     const loopGuard = new CoordinatorLoopGuard()
     const seenUsageKeys = new Set<string>()
-    const sessionUsageWatermarks = new Map<string, { tokens: number; cost: number }>()
+    const observedSessionTotals = new Map<string, { tokens: number; cost: number }>()
     const eventChains = new Map<string, Promise<void>>()
 
     const parseTokenCount = (raw: any): number => {
@@ -87,6 +87,30 @@ export default Plugin.define({
       if (raw.totalTokens !== undefined) return num(raw.totalTokens)
       const cache = raw.cache && typeof raw.cache === "object" ? raw.cache : {}
       return num(raw.input) + num(raw.output) + num(raw.reasoning) + num(cache.read) + num(cache.write) + num(raw.inputTokens) + num(raw.outputTokens)
+    }
+
+    const parseCost = (raw: unknown): number =>
+      typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0
+
+    const readHostSessionUsage = async (sessionID: string): Promise<{ tokens: number; cost: number }> => {
+      const observed = observedSessionTotals.get(sessionID) ?? { tokens: 0, cost: 0 }
+      try {
+        const info: any = await ctx.session.get({ sessionID })
+        const tokens = parseTokenCount(info?.tokens ?? info?.usage)
+        const cost = parseCost(info?.cost ?? info?.usage?.cost)
+        return { tokens: Math.max(observed.tokens, tokens), cost: Math.max(observed.cost, cost) }
+      } catch {
+        return observed
+      }
+    }
+
+    const ensureUsageWatermark = async (sessionID: string, root: string): Promise<{ tokens: number; cost: number }> => {
+      const ledger = hub.openLedger(root)
+      const existing = ledger.getUsageWatermark(sessionID)
+      if (existing) return existing
+      const baseline = await readHostSessionUsage(sessionID)
+      ledger.setUsageWatermark(sessionID, baseline.tokens, baseline.cost)
+      return baseline
     }
 
     let specialists!: Specialists
@@ -136,8 +160,14 @@ export default Plugin.define({
       },
     }
 
-    const engine = new ResearchEngine(hub, host, positiveInt(options.concurrency, 1), (root) =>
-      specialists.interruptActive(root),
+    const engine = new ResearchEngine(
+      hub,
+      host,
+      positiveInt(options.concurrency, 1),
+      (root) => specialists.interruptActive(root),
+      async (sessionID, root) => {
+        await ensureUsageWatermark(sessionID, root)
+      },
     )
 
     specialists = new Specialists(
@@ -172,25 +202,53 @@ export default Plugin.define({
       if (typeof sessionID !== "string" || !sessionID) return
       if (specialistProgressEvent(event.type)) specialists.noteProgress(sessionID)
       const type = event.type
-      if (type === "session.deleted") specialists.noteBusy(sessionID, "deleted")
-      else if (type === "session.status") specialists.noteBusy(sessionID, event.data?.status?.type)
-      else if (
+      let verifiedIdle = false
+      if (type === "session.deleted") {
+        specialists.noteBusy(sessionID, "deleted")
+        verifiedIdle = true
+      } else if (type === "session.status") {
+        const statusType = event.data?.status?.type
+        specialists.noteBusy(sessionID, statusType)
+        if (statusType === "idle") verifiedIdle = true
+      } else if (
         type === "session.idle" ||
         type === "session.execution.succeeded" ||
         type === "session.execution.failed" ||
         type === "session.execution.interrupted"
       ) {
         specialists.noteBusy(sessionID, "idle")
+        verifiedIdle = true
       } else if (type === "session.execution.started") {
         specialists.noteBusy(sessionID, "busy")
+      }
+      if (verifiedIdle && hub.roleOf(sessionID) === "specialist") {
+        const root = hub.rootOf(sessionID)
+        if (root && hub.openLedger(root).markSpecialistExitVerifiedBySession(sessionID)) {
+          hub.notifyChanged(root)
+        }
       }
     }
 
     const handleEvent = async (event: any) => {
       if (!listening) return
       const sessionID = event?.data?.sessionID
-      if (typeof sessionID !== "string" || !hub.isAssociated(sessionID)) return
+      if (typeof sessionID !== "string" || !sessionID) return
       const type = String(event.type ?? "")
+      if (type === "session.usage.updated") {
+        const data = event.data ?? {}
+        const aggTokens = parseTokenCount(data.tokens ?? data.usage)
+        const aggCost = parseCost(data.cost ?? data.usage?.cost)
+        const prev = observedSessionTotals.get(sessionID)
+        observedSessionTotals.set(sessionID, {
+          tokens: Math.max(prev?.tokens ?? 0, aggTokens),
+          cost: Math.max(prev?.cost ?? 0, aggCost),
+        })
+        if (observedSessionTotals.size > 512) {
+          observedSessionTotals.delete(observedSessionTotals.keys().next().value!)
+        }
+      }
+      const root = hub.rootOf(sessionID)
+      if (!root) return
       if (type === "session.execution.started") {
         engine.onExecutionStarted(sessionID, String(event.id ?? Date.now()))
       } else if (
@@ -207,7 +265,8 @@ export default Plugin.define({
           await engine.onShellNotice(sessionID, typeof meta.shellID === "string" ? meta.shellID : undefined)
         }
       } else if (type === "session.tool.failed") {
-        engine.onShellAfter(sessionID, String(event.data?.id ?? ""), false, null)
+        const callId = typeof event.data?.id === "string" ? event.data.id : ""
+        if (callId) engine.onShellAfter(sessionID, callId, false, null)
       } else if (type === "session.step.ended" || type === "session.step.failed" || type === "session.usage.recorded") {
         const data = event.data ?? {}
         const key = `${type}:${sessionID}:${event.id ?? data.assistantMessageID ?? data.stepID ?? ""}`
@@ -215,29 +274,23 @@ export default Plugin.define({
           seenUsageKeys.add(key)
           if (seenUsageKeys.size > 4096) seenUsageKeys.clear()
           const tokens = parseTokenCount(data.tokens ?? data.usage)
-          const rawCost = data.cost ?? data.usage?.cost
-          const cost = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0
+          const cost = parseCost(data.cost ?? data.usage?.cost)
           if (tokens > 0 || cost > 0) {
-            const wm = sessionUsageWatermarks.get(sessionID) ?? { tokens: 0, cost: 0 }
-            wm.tokens += tokens
-            wm.cost += cost
-            sessionUsageWatermarks.set(sessionID, wm)
+            const wm = await ensureUsageWatermark(sessionID, root)
+            hub.openLedger(root).setUsageWatermark(sessionID, wm.tokens + tokens, wm.cost + cost)
             engine.recordUsage(sessionID, tokens, cost)
           }
         }
       } else if (type === "session.usage.updated") {
-        // Cumulative session total: only record positive delta above already-recorded step totals to prevent double-counting.
+        // Cumulative session total: subtract persisted baseline/watermark so pre-research chat cost and reloads never double-count.
         const data = event.data ?? {}
         const aggTokens = parseTokenCount(data.tokens ?? data.usage)
-        const rawCost = data.cost ?? data.usage?.cost
-        const aggCost = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0
-        const wm = sessionUsageWatermarks.get(sessionID) ?? { tokens: 0, cost: 0 }
+        const aggCost = parseCost(data.cost ?? data.usage?.cost)
+        const wm = await ensureUsageWatermark(sessionID, root)
         const deltaTokens = Math.max(0, aggTokens - wm.tokens)
         const deltaCost = Math.max(0, aggCost - wm.cost)
         if (deltaTokens > 0 || deltaCost > 0) {
-          wm.tokens += deltaTokens
-          wm.cost += deltaCost
-          sessionUsageWatermarks.set(sessionID, wm)
+          hub.openLedger(root).setUsageWatermark(sessionID, wm.tokens + deltaTokens, wm.cost + deltaCost)
           engine.recordUsage(sessionID, deltaTokens, deltaCost)
         }
       }

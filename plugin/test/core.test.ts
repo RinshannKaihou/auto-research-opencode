@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { exportObject, readObjectSlice, resolveInside, storeBytes } from "../src/core/artifacts"
+import { exportObject, objectPathFor, readObjectSlice, resolveInside, storeBytes } from "../src/core/artifacts"
 import { computeBudgetSnapshot } from "../src/core/budget"
 import { ResearchLedger } from "../src/core/ledger"
 import { SessionRegistry, findProjectRoot } from "../src/core/registry"
@@ -324,6 +324,129 @@ describe("core ledger, artifacts, budget & query", () => {
           review: { status: "unreviewed", refs: [], limitations: ["none"] },
         }),
       ).toThrow(/未处置的异议/)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("reopens existing ledger on Bun 1.3.10, blocks reserved-dir symlink exports, checks all pub items & SHA challenges, and scopes overview to current generation", () => {
+    const root = makeRoot()
+    mkdirSync(join(root, ".git"), { recursive: true })
+    let ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Round 2 core invariants", "ses_main", root)
+      ledger.startOrResume("ses_main")
+      const n1 = ledger.proposeNode("ses_main", { question: "Gen 1 node" })
+      const { task } = ledger.dispatchNode("ses_main", n1.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(task.id, "ses_n1", root)
+
+      const pub1 = ledger.publish("ses_n1", {
+        status: "complete",
+        summary: "Gen 1 report + data",
+        items: [
+          { itemId: "report", content: "CHALLENGED_REPORT_V1" },
+          { itemId: "data", content: "DATA_TABLE_V1" },
+        ],
+        isDeliverable: true,
+      })
+
+      // P1-7: symlink alias pointing to .git or .research MUST be blocked on export.
+      const reportSha = pub1.publication.items[0]!.sha256
+      symlinkSync(join(root, ".git"), join(root, "git-alias"))
+      symlinkSync(join(root, ".research"), join(root, "res-alias"))
+      expect(() => exportObject(root, pub1.ref, reportSha, "git-alias/hooks/pre-commit")).toThrow(/Cannot export inside \.git/)
+      expect(() => exportObject(root, pub1.ref, reportSha, "res-alias/evil.txt")).toThrow(/Cannot export inside \.research/)
+      expect(existsSync(join(root, ".git", "hooks", "pre-commit"))).toBe(false)
+      expect(existsSync(join(root, ".research", "evil.txt"))).toBe(false)
+
+      // P2-3: republishing identical challenged bytes under a new pub ID must still block answered conclude.
+      ledger.addRelation("ses_n1", {
+        sourceRef: "pub/P-001#data",
+        targetRef: "pub/P-001#report",
+        label: "challenges",
+        note: "Needs revision",
+      })
+      const pub2 = ledger.publish("ses_n1", {
+        status: "complete",
+        summary: "Identical republish",
+        items: [{ itemId: "report", content: "CHALLENGED_REPORT_V1" }],
+      })
+      ledger.finishTask("ses_n1", { state: "done", summary: "Done" })
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Bypass with republished identical SHA",
+          finalRef: pub2.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/未处置的异议/)
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Bypass with whole pub ID",
+          finalRef: `pub/${pub2.publication.id}`,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/未处置的异议/)
+
+      // P2-4: whole-pub conclude verifies integrity of EVERY item, not only items[0].
+      const pub3 = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Revised report + table",
+        items: [
+          { itemId: "report", content: "REVISED_REPORT_V2" },
+          { itemId: "table", content: "UNIQUE_TABLE_V2" },
+        ],
+      })
+      const tablePath = objectPathFor(root, pub3.publication.items[1]!.sha256)
+      unlinkSync(tablePath)
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Corrupted secondary item",
+          finalRef: `pub/${pub3.publication.id}`,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/Stored object missing/)
+
+      // Conclude Gen 1 cleanly with partial outcome & gap, then reopen Gen 2 and check P2-5 overview generation scoping.
+      const pub4 = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Gen 1 final",
+        items: [{ itemId: "report", content: "GEN1_FINAL" }],
+        isDeliverable: true,
+      })
+      ledger.conclude("ses_main", {
+        summary: "Gen 1 concluded",
+        finalRef: pub4.ref,
+        outcome: "partial",
+        gaps: ["GEN1_OLD_GAP"],
+        review: { status: "unreviewed", refs: [], limitations: ["none"] },
+      })
+
+      // P2-1: closing and reopening with { create: false } must work cleanly on Bun 1.3.10+.
+      ledger.close()
+      ledger = new ResearchLedger(root, { create: false })
+      expect(ledger.getProject()?.state).toBe("concluded")
+
+      // Reopen Gen 2 and publish Gen 2 deliverable.
+      ledger.startOrResume("ses_main", { guidance: "Start generation 2" })
+      const pubGen2 = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Gen 2 draft",
+        items: [{ itemId: "report", content: "GEN2_REPORT" }],
+        isDeliverable: true,
+      })
+      const ov = buildBoardOverview(ledger)
+      expect(ov.project?.generation).toBe(2)
+      expect(ov.conclusion).toBeNull()
+      expect(ov.openGaps).not.toContain("GEN1_OLD_GAP")
+      expect(ov.deliverable?.id).toBe(pubGen2.publication.id)
+      expect(ov.project?.deliverableRef).toBe(pubGen2.ref)
     } finally {
       ledger.close()
     }

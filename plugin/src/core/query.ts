@@ -162,16 +162,18 @@ export function buildBoardOverview(ledger: ResearchLedger): BoardOverview {
       budgetSnapshot: null,
     }
   }
-  const conclusion = ledger.getConclusion()
+  const conclusion = ledger.getConclusion(project.generation)
   const pubs = ledger.listPublications()
-  let deliverable = pubs.find((p) => p.isDeliverable) ?? null
+  const genPubs = pubs.filter((p) => p.generation === project.generation)
+  let deliverable = genPubs.find((p) => p.isDeliverable) ?? null
   if (project.deliverableRef) {
     try {
       const parsed = parseRef(project.deliverableRef)
       if (parsed.kind === "pub") deliverable = ledger.getPublication(parsed.id) ?? deliverable
     } catch {}
   }
-  if (!deliverable && pubs.length) deliverable = pubs[0]!
+  if (!deliverable && genPubs.length) deliverable = genPubs[0]!
+  if (!deliverable) deliverable = pubs.find((p) => p.isDeliverable) ?? pubs[0] ?? null
   const nodes = ledger.listNodes()
   const tasks = ledger.listTasks()
   const knowledge = ledger.listLatestKnowledge()
