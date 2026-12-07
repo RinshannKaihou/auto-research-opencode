@@ -173,7 +173,6 @@ export function buildBoardOverview(ledger: ResearchLedger): BoardOverview {
     } catch {}
   }
   if (!deliverable && genPubs.length) deliverable = genPubs[0]!
-  if (!deliverable) deliverable = pubs.find((p) => p.isDeliverable) ?? pubs[0] ?? null
   const nodes = ledger.listNodes()
   const tasks = ledger.listTasks()
   const knowledge = ledger.listLatestKnowledge()

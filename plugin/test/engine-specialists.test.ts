@@ -747,4 +747,163 @@ describe("autonomous engine, hooks, and TLA-safe specialists", () => {
       }
     }
   })
+
+  test("round-3 runtime invariants: stop cancels in-flight auto, stale gen failure cannot touch new gen, crash during create keeps turn budget, hot reload without host.busy keeps unverified specialist busy", async () => {
+    // 1. Stop while auto() awaits pumpQueue -> host.create MUST NOT send resume=true to main.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        await engine.init("ses_main", root, "Stop during auto pumpQueue")
+        const ledger = hub.openLedger(root)
+        ledger.proposeNode("ses_main", { question: "Queued node" })
+        ledger.dispatchNode("ses_main", "X-001")
+
+        let releaseCreate!: () => void
+        const origCreate = host.create.bind(host)
+        host.create = async (title, dir, model, perms) => {
+          await new Promise<void>((r) => (releaseCreate = r))
+          return origCreate(title, dir, model, perms)
+        }
+        const autoPromise = engine.auto("ses_main", root, "")
+        await new Promise((r) => setTimeout(r, 10))
+        await engine.stop("ses_main", root)
+        releaseCreate()
+        const autoRes = await autoPromise
+        expect(ledger.getProject()?.state).toBe("stopped")
+        expect(host.synthetics.filter((s) => s.sessionID === "ses_main" && s.resume).length).toBe(0)
+        expect(autoRes.message).toContain("已取消")
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // 2. Late Gen 1 synthetic rejection after Gen 2 started MUST NOT pause Gen 2 or refund Gen 2's turn.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        let rejectGen1!: (err: Error) => void
+        let callIdx = 0
+        const origSyn = host.synthetic.bind(host)
+        host.synthetic = async (sid, text, label, resume, msgID) => {
+          callIdx++
+          if (callIdx === 1) {
+            return new Promise<void>((_res, rej) => {
+              rejectGen1 = rej
+            })
+          }
+          return origSyn(sid, text, label, resume, msgID)
+        }
+        const gen1Auto = engine.auto("ses_main", root, "Gen 1 hangs")
+        await new Promise((r) => setTimeout(r, 10))
+        await engine.stop("ses_main", root)
+        await engine.auto("ses_main", root, "Start Gen 2")
+        const ledger = hub.openLedger(root)
+        expect(ledger.getProject()?.generation).toBe(2)
+        expect(ledger.getProject()?.state).toBe("running")
+        expect(ledger.getBudget().usedTurns).toBe(1)
+
+        // Now Gen 1's hanging synthetic rejects late.
+        rejectGen1(new Error("late gen1 network failure"))
+        await expect(gen1Auto).rejects.toThrow(/提交推进轮次失败/)
+
+        // Gen 2 MUST remain running with usedTurns=1 and unpaused main session.
+        expect(ledger.getProject()?.generation).toBe(2)
+        expect(ledger.getProject()?.state).toBe("running")
+        expect(ledger.getBudget().usedTurns).toBe(1)
+        expect(ledger.getSession("ses_main")?.pauseReason).toBeNull()
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // 3. Process crash while host.create is in flight does not consume a turn reservation.
+    {
+      const root = makeRoot()
+      const reg = join(root, "reg.sqlite3")
+      const host = makeFakeHost()
+      const hub1 = new StoreHub(root, reg)
+      const engine1 = new ResearchEngine(hub1, host, 1)
+      await engine1.init("ses_main", root, "Crash during create budget")
+      const ledger1 = hub1.openLedger(root)
+      ledger1.setBudget("ses_main", { maxTurns: 2 }, "two turns total")
+      await engine1.auto("ses_main", root, "")
+      expect(ledger1.getBudget().usedTurns).toBe(1)
+      const n1 = ledger1.proposeNode("ses_main", { question: "Crash node" })
+      host.create = () => new Promise<string>(() => {}) // never resolves before crash
+      void engine1.dispatch("ses_main", n1.id)
+      await new Promise((r) => setTimeout(r, 10))
+      expect(ledger1.getBudget().usedTurns).toBe(1)
+      engine1.dispose()
+      hub1.closeAll()
+
+      const host2 = makeFakeHost()
+      const hub2 = new StoreHub(root, reg)
+      const engine2 = new ResearchEngine(hub2, host2, 1)
+      try {
+        engine2.recoverColdStart()
+        const ledger2 = hub2.openLedger(root)
+        expect(ledger2.getTask("T-001")?.status).toBe("queued")
+        expect(ledger2.getBudget().usedTurns).toBe(1)
+        // Resuming can launch T-001 using the remaining 2nd turn.
+        await engine2.auto("ses_main", root, "")
+        expect(ledger2.getTask("T-001")?.status).toBe("running")
+      } finally {
+        engine2.dispose()
+        hub2.closeAll()
+      }
+    }
+
+    // 4. Hot reload without host.busy keeps unverified specialist conservatively busy until explicit idle event.
+    {
+      const root = makeRoot()
+      const reg = join(root, "reg.sqlite3")
+      const hostNoBusy: SessionHost = (() => {
+        const h = makeFakeHost()
+        const { busy: _omit, ...rest } = h
+        return rest
+      })()
+      const hub = new StoreHub(root, reg)
+      const engine = new ResearchEngine(hub, hostNoBusy, 1)
+      try {
+        await engine.auto("ses_main", root, "Hot reload specialist busy")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Node" })
+        const { task } = ledger.dispatchNode("ses_main", n1.id)
+        ledger.claimQueuedTasks(1)
+        ledger.bindTaskSession(task.id, "ses_n1", root)
+        hub.register("ses_n1", root, "node", n1.id, task.id)
+        const spRow = ledger.createSpecialist("ses_n1", {
+          label: "old-sp",
+          prompt: "work",
+          mode: "research",
+          inputs: [],
+          tools: ["read"],
+          fanoutLimit: 1,
+        })
+        ledger.bindSpecialistSession(spRow.id, "ses_sp_live", root)
+        ledger.finishSpecialist(spRow.id, { status: "unverified", exitVerified: false, error: "stop timed out" })
+
+        // Fresh Specialists instance after hot reload (empty in-memory state, no host.busy).
+        const reloaded = new Specialists(hub, hostNoBusy, () => undefined, 1, 5_000, 100, 30, 30)
+        await expect(reloaded.delegate("ses_n1", { label: "second", question: "Should block" })).rejects.toThrow(/并发专家已达上限/)
+        expect(ledger.getSpecialist(spRow.id)?.exitVerified).toBe(false)
+
+        // Only after an explicit idle observation does reconciliation verify exit and free fanout.
+        reloaded.noteBusy("ses_sp_live", "idle")
+        await reloaded.reconcileUnverified(root, n1.id)
+        expect(ledger.getSpecialist(spRow.id)?.exitVerified).toBe(true)
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+  })
 })

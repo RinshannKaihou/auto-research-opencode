@@ -145,6 +145,8 @@ describe("board views & OpenTUI host safety", () => {
     expect(boardSrc).toContain("ov?.conclusion?.finalRef")
     expect(boardSrc).toContain("ov?.project?.deliverableRef")
     expect(boardSrc).toContain("loadMoreReader")
+    expect(boardSrc).toContain("if (seq !== readerSeq) return")
+    expect(boardSrc).toContain("closeReader()")
   })
 
   test("reader resolves whole-publication final_ref to primary item with siblings and paginates reports longer than 256 KB", async () => {

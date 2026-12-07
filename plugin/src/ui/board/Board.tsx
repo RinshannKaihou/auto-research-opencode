@@ -54,6 +54,7 @@ export function ResearchBoard(props: {
 
   let listBox: ScrollBoxRenderable | undefined
   let readerBox: ScrollBoxRenderable | undefined
+  let readerSeq = 0
 
   const nodeItems = createMemo(() => flattenNodeItems(nodesView()))
   const outputItems = createMemo(() => flattenOutputItems(outputsView(), outSubtab()))
@@ -82,12 +83,20 @@ export function ResearchBoard(props: {
 
   const fetchReaderSlice = (ref: string, offset: number, limit: number) => rpcBoard("read", { ref, offset, limit })
 
+  function closeReader(): void {
+    readerSeq++
+    setReader(null)
+  }
+
   async function openRef(ref: string, title?: string, siblings: ReaderSibling[] = [], siblingIndex = 0): Promise<void> {
+    const seq = ++readerSeq
     try {
       setError("")
       const doc = await loadReaderDocument(fetchReaderSlice, ref, title, siblings, siblingIndex)
+      if (seq !== readerSeq) return
       setReader(doc)
     } catch (err) {
+      if (seq !== readerSeq) return
       setError(errorText(err))
     }
   }
@@ -95,10 +104,14 @@ export function ResearchBoard(props: {
   async function loadMore(): Promise<void> {
     const cur = reader()
     if (!cur || cur.nextOffset === null) return
+    const seq = ++readerSeq
     try {
       setError("")
-      setReader(await loadMoreReader(fetchReaderSlice, cur))
+      const next = await loadMoreReader(fetchReaderSlice, cur)
+      if (seq !== readerSeq) return
+      setReader(next)
     } catch (err) {
+      if (seq !== readerSeq) return
       setError(errorText(err))
     }
   }
@@ -112,7 +125,7 @@ export function ResearchBoard(props: {
   }
 
   function switchTab(next: BoardTab) {
-    setReader(null)
+    closeReader()
     setTab(next)
     setSelected(0)
     void refresh()
@@ -156,8 +169,8 @@ export function ResearchBoard(props: {
     mode: "global",
     priority: 2,
     commands: [
-      { bind: "escape", run: () => { if (reader()) setReader(null); else props.onClose() } },
-      { bind: "q", run: () => { if (reader()) setReader(null); else props.onClose() } },
+      { bind: "escape", run: () => { if (reader()) closeReader(); else props.onClose() } },
+      { bind: "q", run: () => { if (reader()) closeReader(); else props.onClose() } },
       { bind: "1", run: () => switchTab("overview") },
       { bind: "2", run: () => switchTab("nodes") },
       { bind: "3", run: () => switchTab("outputs") },
@@ -191,6 +204,7 @@ export function ResearchBoard(props: {
     const timer = setInterval(() => void refresh(), 5_000)
     const unsub = rpc.events.on("changed", () => void refresh())
     onCleanup(() => {
+      readerSeq++
       clearInterval(timer)
       unsub()
     })

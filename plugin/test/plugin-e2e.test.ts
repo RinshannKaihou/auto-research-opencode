@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin from "../index"
+import { SessionRegistry } from "../src/core/registry"
 import { TOOL_NAMES } from "../src/runtime/tools"
 
 const tempDirs: string[] = []
@@ -440,6 +441,56 @@ describe("plugin/index.ts end-to-end", () => {
       await host.flush()
       expect(host.synthetics.length).toBe(beforeIdle + 1)
       expect(host.synthetics.at(-1).sessionID).toBe(nodeSid)
+    } finally {
+      await host.dispose?.()
+    }
+  })
+
+  test("cumulative usage before step.ended does not double-count, and stale specialist registry entry never kills event loop", async () => {
+    const root = makeRoot()
+    const registryPath = join(root, "registry.sqlite3")
+    // Seed a stale specialist entry pointing to a nonexistent/deleted project directory.
+    const reg = new SessionRegistry(registryPath)
+    reg.register("ses_dead_spec", join(root, "deleted-project"), "specialist", "X-001", "S-001")
+    reg.close()
+
+    const host = await mountPlugin(root, { registryPath })
+    try {
+      // Emit completion event for the stale specialist first; must NOT kill the event subscription loop.
+      host.events.push({ type: "session.execution.succeeded", id: "ev_stale_spec", data: { sessionID: "ses_dead_spec" } })
+      await host.flush()
+
+      await host.rpc.command({ action: "init", sessionID: "ses_main", directory: root, args: { goal: "Usage order + resilient loop" } })
+      await host.rpc.command({
+        action: "budget",
+        sessionID: "ses_main",
+        directory: root,
+        args: { limit: "cost", value: "0.24", reason: "tight cap" },
+      })
+      await host.rpc.command({ action: "auto", sessionID: "ses_main", directory: root, args: {} })
+
+      // Cumulative usage arrives FIRST ($0.22), followed by step.ended ($0.03 already inside $0.22).
+      host.events.push({
+        type: "session.usage.updated",
+        id: "ev_cum_first",
+        data: { sessionID: "ses_main", tokens: { input: 200, output: 20 }, cost: 0.22 },
+      })
+      host.events.push({
+        type: "session.step.ended",
+        id: "ev_step_after",
+        data: { sessionID: "ses_main", assistantMessageID: "m1", tokens: { input: 25, output: 5 }, cost: 0.03 },
+      })
+      await host.flush()
+
+      const ov = await host.rpc.board({ view: "overview", directory: root })
+      expect(ov.budget.usedCost).toBeCloseTo(0.22, 6)
+      expect(ov.project.state).toBe("running")
+
+      // Event loop is still alive: execution ended still triggers continuation.
+      const before = host.synthetics.length
+      host.events.push({ type: "session.execution.succeeded", id: "ev_alive", data: { sessionID: "ses_main" } })
+      await host.flush()
+      expect(host.synthetics.length).toBe(before + 1)
     } finally {
       await host.dispose?.()
     }

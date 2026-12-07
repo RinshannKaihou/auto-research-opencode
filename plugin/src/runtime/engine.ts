@@ -129,17 +129,28 @@ export class ResearchEngine {
       guidance: goal.trim() || null,
       model: model ?? null,
     })
+    const expectedGen = project.generation
+    const stillActive = () => {
+      const cur = existing.getProject()
+      return Boolean(cur && cur.state === "running" && cur.generation === expectedGen)
+    }
     this.hub.notifyChanged(existing.root)
     this.refreshDeadline(existing.root)
 
     if (model) await this.host.switchModel(targetSession, model).catch(() => {})
+    if (!stillActive()) {
+      return { sessionID: targetSession, message: "研究状态已变更，本次启动已取消。" }
+    }
 
     // Launch any queued node tasks first.
     const launchedCount = await this.pumpQueue(existing.root)
+    if (!stillActive()) {
+      return { sessionID: targetSession, message: "研究状态已变更，本次启动已取消。" }
+    }
 
     // Kick off main coordinator only if its wait condition is satisfied or it actually transitioned to active.
     let succeededSends = 0
-    const sendErrors: { reason: "budget" | "send_failed"; error: string }[] = []
+    const sendErrors: { reason: "budget" | "send_failed" | "stale"; error: string }[] = []
     const mainSess = existing.getSession(targetSession)!
     const runningTasks = existing.listTasks({ status: ["running", "queued"] })
     const waitSatisfied =
@@ -152,9 +163,15 @@ export class ResearchEngine {
         : runningTasks.length === 0)
     if (waitSatisfied) {
       existing.setSessionPause(targetSession, null, [])
-      const sent = await this.sendTurn(existing.root, targetSession, "【Research 自动推进】等待的节点已结束，继续推进。", "恢复推进")
+      const sent = await this.sendTurn(
+        existing.root,
+        targetSession,
+        "【Research 自动推进】等待的节点已结束，继续推进。",
+        "恢复推进",
+        expectedGen,
+      )
       if (sent.ok) succeededSends++
-      else sendErrors.push(sent)
+      else if (sent.reason !== "stale") sendErrors.push(sent)
     } else if (mainSess.pauseReason !== "wait" && mainNeedsTurn) {
       const isInitialKickoff = mode === "started" || (existing.listNodes().length === 0 && existing.getBudget().usedTurns === 0)
       const prompt = isInitialKickoff
@@ -162,13 +179,14 @@ export class ResearchEngine {
         : mode === "reopened"
           ? `【Research 自动推进】开启第 ${project.generation} 代自主研究。${goal.trim() ? `\n补充指令：${goal.trim()}` : ""}`
           : `【Research 自动推进】已恢复推进。${goal.trim() ? `\n用户回复：${goal.trim()}` : ""}`
-      const sent = await this.sendTurn(existing.root, targetSession, prompt, "自动推进")
+      const sent = await this.sendTurn(existing.root, targetSession, prompt, "自动推进", expectedGen)
       if (sent.ok) succeededSends++
-      else sendErrors.push(sent)
+      else if (sent.reason !== "stale") sendErrors.push(sent)
     }
 
     // Resume only node sessions that actually recovered from a paused state.
     for (const sid of resumedSessions) {
+      if (!stillActive()) break
       if (sid === targetSession) continue
       const sess = existing.getSession(sid)
       if (sess?.role === "node" && sess.taskId && !sess.activeExec) {
@@ -179,16 +197,18 @@ export class ResearchEngine {
             sid,
             "【Research 自动推进】已恢复节点执行，请继续当前工作并在完成后调用 research_finish。",
             "恢复节点",
+            expectedGen,
           )
           if (sent.ok) succeededSends++
-          else sendErrors.push(sent)
+          else if (sent.reason !== "stale") sendErrors.push(sent)
         }
       }
     }
 
     if (sendErrors.length > 0 && succeededSends === 0 && launchedCount === 0) {
       const allBudget = sendErrors.every((e) => e.reason === "budget")
-      if (!allBudget && existing.getProject()?.state === "running") {
+      // Only pause the project if this exact generation is still the active running run.
+      if (!allBudget && stillActive()) {
         const hasLiveWork = existing.listTasks({ status: ["running"] }).some((t) => {
           const s = t.sessionId ? existing.getSession(t.sessionId) : null
           return Boolean(s?.activeExec || t.shellId)
@@ -203,6 +223,10 @@ export class ResearchEngine {
         throw new ResearchError("budget_exhausted", `自主调度预算已到限（${sendErrors[0]!.error}）；请先调整额度再恢复。`)
       }
       throw new ResearchError("turn_send_failed", `提交推进轮次失败（${sendErrors[0]!.error}）；可用 /research auto 重试。`)
+    }
+
+    if (!stillActive() && succeededSends === 0 && launchedCount === 0) {
+      return { sessionID: targetSession, message: "研究状态已变更，本次启动已取消。" }
     }
 
     const label = mode === "started" ? "已启动自主研究" : mode === "reopened" ? `已开启第 ${project.generation} 代研究` : "已恢复自主研究"
@@ -528,23 +552,32 @@ export class ResearchEngine {
     const ledger = this.hub.openLedger(root)
     const node = ledger.getNode(task.nodeId)
     if (!node) return false
-    const reservation = ledger.reserveTurn()
-    if (!reservation.allowed) {
-      ledger.revertUnstartedTask(task.id, `budget:${reservation.reason}`)
-      await this.handleBudgetExhausted(root, reservation.reason ?? "budget")
+    // Fast read-only budget pre-check before creating a host session; reserve the turn only after host.create succeeds.
+    const preExhausted = checkBudgetExhausted(ledger.getBudget())
+    if (preExhausted) {
+      ledger.revertUnstartedTask(task.id, `budget:${preExhausted}`)
+      await this.handleBudgetExhausted(root, preExhausted)
       return false
     }
+    let reservedGen: number | undefined
     try {
       const title = sessionTitle(`${node.id} · ${node.question}`)
       const childId = await this.host.create(title, root, this.modelFor(root))
-      // Re-verify project and task remained running across the async host.create call (e.g. concurrent /research stop or pause).
-      if (ledger.getProject()?.state !== "running" || ledger.getTask(task.id)?.status !== "running") {
-        ledger.refundTurn()
+      // Re-verify project, generation, and task remained running across the async host.create call.
+      const curProj = ledger.getProject()
+      if (!curProj || curProj.state !== "running" || curProj.generation !== task.generation || ledger.getTask(task.id)?.status !== "running") {
         // If soft-paused while host.create was in flight, return the unbound running task to the queue so its slot is not leaked.
         ledger.revertUnstartedTask(task.id, "launch_aborted")
         this.hub.notifyChanged(root)
         return false
       }
+      const reservation = ledger.reserveTurn()
+      if (!reservation.allowed) {
+        ledger.revertUnstartedTask(task.id, `budget:${reservation.reason}`)
+        await this.handleBudgetExhausted(root, reservation.reason ?? "budget")
+        return false
+      }
+      reservedGen = reservation.generation
       ledger.bindTaskSession(task.id, childId, root)
       this.hub.register(childId, root, "node", node.id, task.id)
       this.hub.notifyChanged(root)
@@ -560,7 +593,7 @@ export class ResearchEngine {
       await this.host.synthetic(childId, prompt, `启动节点 ${node.id}`, true, `msg_launch_${randomUUID().replaceAll("-", "")}`)
       return true
     } catch (error) {
-      ledger.refundTurn()
+      if (reservedGen !== undefined) ledger.refundTurn(reservedGen)
       ledger.revertUnstartedTask(task.id, error instanceof Error ? error.message : String(error))
       appendObservation(root, { phase: "launch_failed", task_id: task.id, error: String(error) })
       return false
@@ -602,8 +635,13 @@ export class ResearchEngine {
     sessionId: string,
     text: string,
     label: string,
-  ): Promise<{ ok: true } | { ok: false; reason: "budget" | "send_failed"; error: string }> {
+    expectedGeneration?: number,
+  ): Promise<{ ok: true } | { ok: false; reason: "budget" | "send_failed" | "stale"; error: string }> {
     const ledger = this.hub.openLedger(root)
+    const curProj = ledger.getProject()
+    if (!curProj || curProj.state !== "running" || (expectedGeneration !== undefined && curProj.generation !== expectedGeneration)) {
+      return { ok: false, reason: "stale", error: "project_not_running" }
+    }
     const reservation = ledger.reserveTurn()
     if (!reservation.allowed) {
       const reason = reservation.reason ?? "budget"
@@ -615,9 +653,13 @@ export class ResearchEngine {
       return { ok: true }
     } catch (error) {
       const err = error instanceof Error ? error.message : String(error)
-      ledger.refundTurn()
-      ledger.setSessionPause(sessionId, "send_failed")
-      this.hub.notifyChanged(root)
+      // Scope refund and failure pause strictly to the generation that made this reservation.
+      ledger.refundTurn(reservation.generation)
+      const after = ledger.getProject()
+      if (after && after.generation === reservation.generation && after.state === "running") {
+        ledger.setSessionPause(sessionId, "send_failed")
+        this.hub.notifyChanged(root)
+      }
       appendObservation(root, { phase: "turn_send_failed", session_id: sessionId, error: err })
       return { ok: false, reason: "send_failed", error: err }
     }

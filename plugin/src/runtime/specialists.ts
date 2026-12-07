@@ -243,7 +243,7 @@ export class Specialists {
   private readonly tools = new Map<string, readonly string[]>()
   private readonly researchMode = new Set<string>()
   private readonly progressAt = new Map<string, number>()
-  private readonly sessionBusy = new Map<string, boolean>()
+  private readonly sessionState = new Map<string, "busy" | "idle">()
 
   constructor(
     private readonly hub: StoreHub,
@@ -263,16 +263,20 @@ export class Specialists {
   noteBusy(sessionID: string, status: unknown): void {
     if (!sessionID) return
     if (status === "idle" || status === "deleted") {
-      this.sessionBusy.delete(sessionID)
+      this.sessionState.set(sessionID, "idle")
+    } else if (status === "busy" || status === "retry") {
+      this.sessionState.set(sessionID, "busy")
+    } else {
       return
     }
-    if ((status === "busy" || status === "retry") && (this.tools.has(sessionID) || this.progressAt.has(sessionID))) {
-      this.sessionBusy.set(sessionID, true)
+    if (this.sessionState.size > 512) {
+      this.sessionState.delete(this.sessionState.keys().next().value!)
     }
   }
 
+  /** Conservative without an explicit host busy probe: unobserved sessions stay busy until idle/deleted is observed. */
   appearsBusy(sessionID: string): boolean {
-    return this.sessionBusy.get(sessionID) === true
+    return this.sessionState.get(sessionID) !== "idle"
   }
 
   private childBusy(child: string): Promise<boolean> {
@@ -522,7 +526,7 @@ export class Specialists {
     try {
       await this.host.synthetic(child, text, label, true, messageID)
     } catch (error) {
-      ledger.refundTurn()
+      ledger.refundTurn(reservation.generation)
       throw error
     }
   }

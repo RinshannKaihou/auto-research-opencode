@@ -433,20 +433,67 @@ describe("core ledger, artifacts, budget & query", () => {
       ledger = new ResearchLedger(root, { create: false })
       expect(ledger.getProject()?.state).toBe("concluded")
 
-      // Reopen Gen 2 and publish Gen 2 deliverable.
+      // Reopen Gen 2: before any Gen 2 publication exists, overview deliverable must be null (never Gen 1 report).
       ledger.startOrResume("ses_main", { guidance: "Start generation 2" })
+      const emptyGen2Ov = buildBoardOverview(ledger)
+      expect(emptyGen2Ov.project?.generation).toBe(2)
+      expect(emptyGen2Ov.conclusion).toBeNull()
+      expect(emptyGen2Ov.deliverable).toBeNull()
+
+      // Nested repo `.git` directory must be rejected by exportObject even below project root.
+      mkdirSync(join(root, "workspaces", "X-001", "subrepo", ".git"), { recursive: true })
+      expect(() => exportObject(root, pub4.ref, pub4.publication.items[0]!.sha256, "workspaces/X-001/subrepo/.git/config")).toThrow(
+        /Cannot export inside \.git/,
+      )
+
+      // Active/unverified specialists must block conclude until exit is verified.
+      const n2 = ledger.proposeNode("ses_main", { question: "Gen 2 specialist node" })
+      const { task: t2 } = ledger.dispatchNode("ses_main", n2.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(t2.id, "ses_n2", root)
+      const sp = ledger.createSpecialist("ses_n2", {
+        label: "unverified-sp",
+        prompt: "check",
+        mode: "research",
+        inputs: [],
+        tools: ["read"],
+        fanoutLimit: 2,
+      })
+      ledger.bindSpecialistSession(sp.id, "ses_sp_u", root)
+      ledger.finishSpecialist(sp.id, { status: "unverified", exitVerified: false, error: "still busy" })
+      ledger.finishTask("ses_n2", { state: "done", summary: "Node done" })
+
       const pubGen2 = ledger.publish("ses_main", {
         status: "complete",
         summary: "Gen 2 draft",
         items: [{ itemId: "report", content: "GEN2_REPORT" }],
         isDeliverable: true,
       })
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Trying to conclude while specialist unverified",
+          finalRef: pubGen2.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/仍有未核实退出的活跃专家/)
+      ledger.markSpecialistExitVerified(sp.id)
       const ov = buildBoardOverview(ledger)
       expect(ov.project?.generation).toBe(2)
       expect(ov.conclusion).toBeNull()
       expect(ov.openGaps).not.toContain("GEN1_OLD_GAP")
       expect(ov.deliverable?.id).toBe(pubGen2.publication.id)
       expect(ov.project?.deliverableRef).toBe(pubGen2.ref)
+      expect(
+        ledger.conclude("ses_main", {
+          summary: "Conclude after specialist exit verified",
+          finalRef: pubGen2.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }).conclusion.generation,
+      ).toBe(2)
     } finally {
       ledger.close()
     }

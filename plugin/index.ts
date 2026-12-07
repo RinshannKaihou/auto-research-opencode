@@ -104,13 +104,16 @@ export default Plugin.define({
       }
     }
 
-    const ensureUsageWatermark = async (sessionID: string, root: string): Promise<{ tokens: number; cost: number }> => {
+    const ensureUsageWatermark = async (
+      sessionID: string,
+      root: string,
+    ): Promise<{ tokens: number; cost: number; stepTokens: number; stepCost: number }> => {
       const ledger = hub.openLedger(root)
       const existing = ledger.getUsageWatermark(sessionID)
       if (existing) return existing
       const baseline = await readHostSessionUsage(sessionID)
-      ledger.setUsageWatermark(sessionID, baseline.tokens, baseline.cost)
-      return baseline
+      ledger.setUsageWatermark(sessionID, baseline.tokens, baseline.cost, baseline.tokens, baseline.cost)
+      return { tokens: baseline.tokens, cost: baseline.cost, stepTokens: baseline.tokens, stepCost: baseline.cost }
     }
 
     let specialists!: Specialists
@@ -222,9 +225,13 @@ export default Plugin.define({
         specialists.noteBusy(sessionID, "busy")
       }
       if (verifiedIdle && hub.roleOf(sessionID) === "specialist") {
-        const root = hub.rootOf(sessionID)
-        if (root && hub.openLedger(root).markSpecialistExitVerifiedBySession(sessionID)) {
-          hub.notifyChanged(root)
+        try {
+          const root = hub.rootOf(sessionID)
+          if (root && hub.openLedger(root).markSpecialistExitVerifiedBySession(sessionID)) {
+            hub.notifyChanged(root)
+          }
+        } catch {
+          // Isolate stale/missing project ledgers so one bad registry entry never kills the event loop.
         }
       }
     }
@@ -277,12 +284,22 @@ export default Plugin.define({
           const cost = parseCost(data.cost ?? data.usage?.cost)
           if (tokens > 0 || cost > 0) {
             const wm = await ensureUsageWatermark(sessionID, root)
-            hub.openLedger(root).setUsageWatermark(sessionID, wm.tokens + tokens, wm.cost + cost)
-            engine.recordUsage(sessionID, tokens, cost)
+            const nextStepTokens = wm.stepTokens + tokens
+            const nextStepCost = wm.stepCost + cost
+            const deltaTokens = Math.max(0, nextStepTokens - wm.tokens)
+            const deltaCost = Math.max(0, nextStepCost - wm.cost)
+            hub.openLedger(root).setUsageWatermark(
+              sessionID,
+              wm.tokens + deltaTokens,
+              wm.cost + deltaCost,
+              nextStepTokens,
+              nextStepCost,
+            )
+            if (deltaTokens > 0 || deltaCost > 0) engine.recordUsage(sessionID, deltaTokens, deltaCost)
           }
         }
       } else if (type === "session.usage.updated") {
-        // Cumulative session total: subtract persisted baseline/watermark so pre-research chat cost and reloads never double-count.
+        // Cumulative session total: subtract persisted billed watermark so pre-research chat cost, reloads, and step events never double-count.
         const data = event.data ?? {}
         const aggTokens = parseTokenCount(data.tokens ?? data.usage)
         const aggCost = parseCost(data.cost ?? data.usage?.cost)
@@ -290,7 +307,13 @@ export default Plugin.define({
         const deltaTokens = Math.max(0, aggTokens - wm.tokens)
         const deltaCost = Math.max(0, aggCost - wm.cost)
         if (deltaTokens > 0 || deltaCost > 0) {
-          hub.openLedger(root).setUsageWatermark(sessionID, wm.tokens + deltaTokens, wm.cost + deltaCost)
+          hub.openLedger(root).setUsageWatermark(
+            sessionID,
+            wm.tokens + deltaTokens,
+            wm.cost + deltaCost,
+            wm.stepTokens,
+            wm.stepCost,
+          )
           engine.recordUsage(sessionID, deltaTokens, deltaCost)
         }
       }

@@ -187,9 +187,9 @@ function assertNotReservedPath(root: string, candidatePath: string, allowRoot: b
     }
     return rel
   }
-  const firstSegment = rel.split(sep)[0]
-  if (firstSegment === LEDGER_DIR || firstSegment === ".git") {
-    throw new ResearchError("invalid_export_path", `Cannot export inside ${firstSegment}: ${originalTarget}`)
+  const badSegment = rel.split(sep).find((seg) => seg === LEDGER_DIR || seg === ".git")
+  if (badSegment) {
+    throw new ResearchError("invalid_export_path", `Cannot export inside ${badSegment}: ${originalTarget}`)
   }
   return rel
 }

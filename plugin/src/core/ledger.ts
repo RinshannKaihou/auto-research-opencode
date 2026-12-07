@@ -1577,6 +1577,13 @@ export class ResearchLedger {
       if (activeTasks.length) {
         throw new ResearchError("active_tasks_exist", `仍有未结束的节点任务（${activeTasks.map((t) => t.id).join(", ")}），无法结项`)
       }
+      const activeSpecs = this.listActiveSpecialists()
+      if (activeSpecs.length) {
+        throw new ResearchError(
+          "active_specialists_exist",
+          `仍有未核实退出的活跃专家（${activeSpecs.map((s) => s.id).join(", ")}），请待其退出核实后再结项`,
+        )
+      }
       if (input.outcome === "answered") {
         const challengedKnowledge = this.listLatestKnowledge({ status: "challenged" })
         const pub = resolvedFinal.pub!
@@ -1679,20 +1686,21 @@ export class ResearchLedger {
 
   // ---------- Budgets & Events ----------
 
-  getUsageWatermark(sessionId: string): { tokens: number; cost: number } | null {
+  getUsageWatermark(sessionId: string): { tokens: number; cost: number; stepTokens: number; stepCost: number } | null {
     const row = this.db.query("SELECT value FROM meta WHERE key = ?").get(`usage_watermark:${sessionId}`) as { value: string } | null
     if (!row) return null
-    const parsed = parseJson<{ tokens?: number; cost?: number }>(row.value, {})
-    return {
-      tokens: typeof parsed.tokens === "number" && Number.isFinite(parsed.tokens) ? parsed.tokens : 0,
-      cost: typeof parsed.cost === "number" && Number.isFinite(parsed.cost) ? parsed.cost : 0,
-    }
+    const parsed = parseJson<{ tokens?: number; cost?: number; stepTokens?: number; stepCost?: number }>(row.value, {})
+    const tokens = typeof parsed.tokens === "number" && Number.isFinite(parsed.tokens) ? parsed.tokens : 0
+    const cost = typeof parsed.cost === "number" && Number.isFinite(parsed.cost) ? parsed.cost : 0
+    const stepTokens = typeof parsed.stepTokens === "number" && Number.isFinite(parsed.stepTokens) ? parsed.stepTokens : tokens
+    const stepCost = typeof parsed.stepCost === "number" && Number.isFinite(parsed.stepCost) ? parsed.stepCost : cost
+    return { tokens, cost, stepTokens, stepCost }
   }
 
-  setUsageWatermark(sessionId: string, tokens: number, cost: number): void {
+  setUsageWatermark(sessionId: string, tokens: number, cost: number, stepTokens = tokens, stepCost = cost): void {
     this.db
       .query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-      .run(`usage_watermark:${sessionId}`, JSON.stringify({ tokens, cost }))
+      .run(`usage_watermark:${sessionId}`, JSON.stringify({ tokens, cost, stepTokens, stepCost }))
   }
 
   getBudget(): BudgetState {
@@ -1757,21 +1765,27 @@ export class ResearchLedger {
     })
   }
 
-  reserveTurn(): { allowed: boolean; reason?: string; snapshot: BudgetSnapshot | null } {
+  reserveTurn(): { allowed: boolean; generation: number; reason?: string; snapshot: BudgetSnapshot | null } {
     return this.tx(() => {
       const budget = this.getBudget()
       const exhausted = checkBudgetExhausted(budget)
       if (exhausted) {
-        return { allowed: false, reason: exhausted, snapshot: computeBudgetSnapshot(budget) }
+        return { allowed: false, generation: budget.generation, reason: exhausted, snapshot: computeBudgetSnapshot(budget) }
       }
       const now = nowIso()
       this.db.query("UPDATE budgets SET used_turns = used_turns + 1, updated_at = ? WHERE id = 1").run(now)
       const updated = this.getBudget()
-      return { allowed: true, snapshot: computeBudgetSnapshot(updated) }
+      return { allowed: true, generation: updated.generation, snapshot: computeBudgetSnapshot(updated) }
     })
   }
 
-  refundTurn(): void {
+  refundTurn(expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined) {
+      this.db
+        .query("UPDATE budgets SET used_turns = MAX(0, used_turns - 1), updated_at = ? WHERE id = 1 AND generation = ?")
+        .run(nowIso(), expectedGeneration)
+      return
+    }
     this.db.query("UPDATE budgets SET used_turns = MAX(0, used_turns - 1), updated_at = ? WHERE id = 1").run(nowIso())
   }
 
