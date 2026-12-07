@@ -51,6 +51,11 @@ export function findLegacyProjectRoot(directory: string): string | null {
   }
 }
 
+export function hasCoexistingLegacyLedger(root: string): boolean {
+  const key = canonicalPath(root)
+  return existsSync(ledgerPathFor(key)) && existsSync(legacyLedgerPathFor(key))
+}
+
 export function legacyLedgerError(root: string): ResearchError {
   return new ResearchError(
     "legacy_ledger_detected",
@@ -82,20 +87,28 @@ export class SessionRegistry {
     if (this.db) return this.db
     if (!create && !existsSync(this.path)) return null
     mkdirSync(dirname(this.path), { recursive: true })
-    const db = new Database(this.path, { create: true })
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      CREATE TABLE IF NOT EXISTS sessions (
-        session_id TEXT PRIMARY KEY,
-        root TEXT NOT NULL,
-        role TEXT NOT NULL,
-        node_id TEXT,
-        task_id TEXT,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root);
-    `)
+    const db = new Database(this.path, { readwrite: true, create: true })
+    try {
+      db.exec(`
+        PRAGMA busy_timeout = 5000;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS sessions (
+          session_id TEXT PRIMARY KEY,
+          root TEXT NOT NULL,
+          role TEXT NOT NULL,
+          node_id TEXT,
+          task_id TEXT,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root);
+      `)
+    } catch (error) {
+      try {
+        db.close()
+      } catch {}
+      throw error
+    }
     this.db = db
     return db
   }

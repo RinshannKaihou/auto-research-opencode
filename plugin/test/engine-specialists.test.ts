@@ -906,4 +906,117 @@ describe("autonomous engine, hooks, and TLA-safe specialists", () => {
       }
     }
   })
+
+  test("round-4 runtime invariants: expectedInterrupts does not leak, node interrupt pauses task for retry/conclude, shellId does not swallow interrupt, reopen skips old tasks, legacy pause/stop & coexistence notice", async () => {
+    // 1. expectedInterrupts cleanup when stop() interrupts idle session or new execution starts.
+    {
+      const root = makeRoot()
+      const reg = join(root, "reg.sqlite3")
+      const host = makeFakeHost()
+      host.interrupt = async () => false
+      const hub = new StoreHub(root, reg)
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        await engine.auto("ses_main", root, "Expected interrupts test")
+        await engine.stop("ses_main", root)
+        await engine.auto("ses_main", root, "")
+        engine.onExecutionStarted("ses_main", "exec_gen2")
+        await engine.onExecutionEnded("ses_main", "interrupted")
+        expect(hub.openLedger(root).getSession("ses_main")?.pauseReason).toBe("user_interrupt")
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // 2. Node user interrupt (even with active shellId) pauses task so retry works and conclude blocks; reopen gen 2 ignores old paused tasks.
+    {
+      const root = makeRoot()
+      const reg = join(root, "reg.sqlite3")
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, reg)
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        await engine.auto("ses_main", root, "Node interrupt test")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Run benchmark" })
+        const d1 = await engine.dispatch("ses_main", n1.id)
+        const task1 = ledger.getTask(String(d1.task_id))!
+        const nodeSid = task1.sessionId!
+        engine.onExecutionStarted(nodeSid, "exec_n1")
+        engine.onShellBefore(nodeSid, "call_sh1")
+        engine.onShellAfter(nodeSid, "call_sh1", true, "sh_1")
+
+        // User interrupts the node turn while background shell was tracked: must NOT be swallowed!
+        await engine.onExecutionEnded(nodeSid, "interrupted")
+        expect(ledger.getTask(task1.id)?.status).toBe("paused")
+        expect(ledger.getSession(nodeSid)?.pauseReason).toBe("user_interrupt")
+
+        // Conclude must still be blocked by current-gen paused task.
+        const p = ledger.publish("ses_main", { status: "complete", summary: "Premature", items: [{ itemId: "r", content: "ok" }] })
+        expect(() =>
+          ledger.conclude("ses_main", {
+            summary: "Should fail",
+            finalRef: p.ref,
+            outcome: "answered",
+            gaps: [],
+            review: { status: "unreviewed", refs: [], limitations: ["none"] },
+          }),
+        ).toThrow(/未结束的节点任务/)
+
+        // /research retry succeeds on the paused node task instead of failing with node_active!
+        const retried = await engine.retry("ses_main", n1.id, "retry after user interrupt")
+        expect(retried.message).toContain("T-002")
+        expect(ledger.getTask(task1.id)?.status).toBe("failed")
+
+        // Stop gen 1 (pausing T-002) and reopen gen 2: gen-1 paused task must NOT be resurrected!
+        const synBeforeReopen = host.synthetics.length
+        await engine.stop("ses_main", root)
+        expect(ledger.getTask("T-002")?.status).toBe("paused")
+        await engine.auto("ses_main", root, "")
+        expect(ledger.getProject()?.generation).toBe(2)
+        expect(ledger.getTask("T-002")?.status).toBe("paused")
+        const reopenedSends = host.synthetics.slice(synBeforeReopen)
+        expect(reopenedSends.some((s) => s.sessionID === "ses_main" && s.resume)).toBe(true)
+        expect(reopenedSends.some((s) => s.sessionID !== "ses_main" && s.resume)).toBe(false)
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // 3. Legacy pause/stop surfaces legacy_ledger_detected; coexistence surfaces hint on auto.
+    {
+      const legacyDir = makeRoot()
+      const { mkdirSync, writeFileSync } = await import("node:fs")
+      mkdirSync(join(legacyDir, ".research"), { recursive: true })
+      writeFileSync(join(legacyDir, ".research", "state.sqlite3"), "legacy")
+      const host = makeFakeHost()
+      const hub = new StoreHub(legacyDir, join(legacyDir, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        await expect(engine.pause(null, legacyDir)).rejects.toThrow(/旧版 v0\.2\.x/)
+        await expect(engine.stop(null, legacyDir)).rejects.toThrow(/旧版 v0\.2\.x/)
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+    {
+      const coexistDir = makeRoot()
+      const { writeFileSync } = await import("node:fs")
+      const host = makeFakeHost()
+      const hub = new StoreHub(coexistDir, join(coexistDir, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1)
+      try {
+        await engine.init("ses_main", coexistDir, "Coexist goal")
+        writeFileSync(join(coexistDir, ".research", "state.sqlite3"), "legacy")
+        const res = await engine.auto("ses_main", coexistDir, "")
+        expect(res.message).toContain("state.sqlite3")
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+  })
 })

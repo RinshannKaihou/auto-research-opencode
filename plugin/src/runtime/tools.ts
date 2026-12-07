@@ -1,6 +1,6 @@
 /**
  * Ten orthogonal research tools, JSON-Schema parameter validation, and role-based tool filtering.
- * Replaces the legacy 24-tool surface while preserving full coordinator/node/specialist capability.
+ * Replaces the legacy 27-tool surface while preserving full coordinator/node/specialist capability.
  */
 import type { Role } from "../core/types"
 

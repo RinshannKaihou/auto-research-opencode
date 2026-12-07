@@ -4,7 +4,15 @@
  */
 import { existsSync } from "node:fs"
 import { ResearchLedger } from "../core/ledger"
-import { SessionRegistry, canonicalPath, findProjectRoot, ledgerPathFor, type RegistryEntry } from "../core/registry"
+import {
+  SessionRegistry,
+  canonicalPath,
+  findLegacyProjectRoot,
+  findProjectRoot,
+  ledgerPathFor,
+  legacyLedgerError,
+  type RegistryEntry,
+} from "../core/registry"
 import { ResearchError, type Role } from "../core/types"
 
 export class StoreHub {
@@ -57,6 +65,8 @@ export class StoreHub {
     const existing = this.ledgers.get(key)
     if (existing) return existing
     if (!create && !existsSync(ledgerPathFor(key))) {
+      const legacyRoot = findLegacyProjectRoot(key)
+      if (legacyRoot) throw legacyLedgerError(legacyRoot)
       throw new ResearchError("project_not_found", `目录 ${key} 尚未建立研究项目`)
     }
     const ledger = new ResearchLedger(key, { create })

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -5,8 +6,8 @@ import { join } from "node:path"
 import { exportObject, objectPathFor, readObjectSlice, resolveInside, storeBytes } from "../src/core/artifacts"
 import { computeBudgetSnapshot } from "../src/core/budget"
 import { ResearchLedger } from "../src/core/ledger"
-import { SessionRegistry, findLegacyProjectRoot, findProjectRoot } from "../src/core/registry"
-import { buildBoardNodes, buildBoardOutputs, buildBoardOverview, queryLedger, readSpecialistInput } from "../src/core/query"
+import { SessionRegistry, findLegacyProjectRoot, findProjectRoot, ledgerPathFor } from "../src/core/registry"
+import { buildBoardNodes, buildBoardOutputs, buildBoardOverview, buildSessionStatus, queryLedger, readSpecialistInput } from "../src/core/query"
 
 const tempDirs: string[] = []
 function makeRoot(): string {
@@ -587,12 +588,12 @@ describe("core ledger, artifacts, budget & query", () => {
         }),
       ).toThrow(/字段检查不一致/)
 
-      // Fix kBad with consistent check.
+      // Fix kBad with consistent check (substantive correction, not editorial reword).
       const kBadFixed = ledger.reviseKnowledge("ses_main", {
         ref: `knowledge/${kBad.id}@1`,
         statement: "Corrected: p95 < 50",
         checks: [{ ref: mRef, path: "/metrics/p95", op: "lt", value: 50 }],
-        changeKind: "reword",
+        changeKind: "correct",
         reason: "fixed typo",
       })
       expect(kBadFixed.checks[0]?.result).toBe("consistent")
@@ -727,6 +728,271 @@ describe("core ledger, artifacts, budget & query", () => {
         review: { status: "reviewed", refs: [mRef], limitations: [] },
       })
       expect(done.conclusion.outcome).toBe("answered")
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("round-4 core invariants: v1->v2 migration, resolveInside ..foo, correct/none rejection, reword anti-wash & relation roll-forward, not_checkable gate, recordUsage finite, coexistence warning", () => {
+    // 1. Schema v1 -> v2 idempotent migration (pre-a2cf522 DB missing the 8 new columns).
+    {
+      const root = makeRoot()
+      mkdirSync(join(root, ".research"), { recursive: true })
+      const dbPath = ledgerPathFor(root)
+      const legacyV1 = new Database(dbPath, { readwrite: true, create: true })
+      legacyV1.exec(`
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE project (id INTEGER PRIMARY KEY CHECK (id = 1), goal TEXT NOT NULL, state TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, pause_reason TEXT, pending_question TEXT, pending_options_json TEXT NOT NULL DEFAULT '[]', deliverable_ref TEXT, model_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE sessions (session_id TEXT PRIMARY KEY, role TEXT NOT NULL, node_id TEXT, task_id TEXT, directory TEXT NOT NULL, pause_reason TEXT, waiting_json TEXT NOT NULL DEFAULT '[]', idle_turns INTEGER NOT NULL DEFAULT 0, error_streak INTEGER NOT NULL DEFAULT 0, active_exec TEXT, updated_at TEXT NOT NULL);
+        CREATE TABLE nodes (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, question TEXT NOT NULL, parent_id TEXT, depends_on_json TEXT NOT NULL DEFAULT '[]', route_tag TEXT, status TEXT NOT NULL DEFAULT 'open', workspace_path TEXT, checkpoint TEXT, checkpoint_ver INTEGER NOT NULL DEFAULT 0, summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, session_id TEXT, generation INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT, shell_id TEXT, shell_call_id TEXT, started_at TEXT, ended_at TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE publications (id TEXT PRIMARY KEY, node_id TEXT, generation INTEGER NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, title TEXT, is_deliverable INTEGER NOT NULL DEFAULT 0, exported_to TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE publication_items (pub_id TEXT NOT NULL, item_id TEXT NOT NULL, rel_path TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, mime TEXT NOT NULL, PRIMARY KEY (pub_id, item_id));
+        CREATE TABLE knowledge (id TEXT NOT NULL, rev INTEGER NOT NULL, kind TEXT NOT NULL, statement TEXT NOT NULL, conditions TEXT, evidence_refs_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active', author_node_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (id, rev));
+        CREATE TABLE relations (id INTEGER PRIMARY KEY AUTOINCREMENT, source_ref TEXT NOT NULL, target_ref TEXT NOT NULL, label TEXT NOT NULL, note TEXT, author_node_id TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE specialists (id TEXT PRIMARY KEY, parent_task_id TEXT, parent_session_id TEXT NOT NULL, node_id TEXT, session_id TEXT, label TEXT NOT NULL, prompt TEXT NOT NULL, mode TEXT NOT NULL, assigned_refs_json TEXT NOT NULL DEFAULT '[]', tools_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL, exit_verified INTEGER NOT NULL DEFAULT 0, error TEXT, report_sha256 TEXT, report_preview TEXT, created_at TEXT NOT NULL, ended_at TEXT);
+        CREATE TABLE conclusions (generation INTEGER PRIMARY KEY, summary TEXT NOT NULL, final_ref TEXT NOT NULL, outcome TEXT NOT NULL, gaps_json TEXT NOT NULL DEFAULT '[]', review_status TEXT NOT NULL, review_refs_json TEXT NOT NULL DEFAULT '[]', review_limitations_json TEXT NOT NULL DEFAULT '[]', exported_to TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE budgets (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL DEFAULT 1, max_turns INTEGER, max_nodes INTEGER, max_seconds INTEGER, max_cost REAL, used_turns INTEGER NOT NULL DEFAULT 0, used_nodes INTEGER NOT NULL DEFAULT 0, used_tokens INTEGER NOT NULL DEFAULT 0, used_cost REAL NOT NULL DEFAULT 0, deadline_at TEXT, updated_at TEXT NOT NULL);
+        CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, generation INTEGER NOT NULL, session_id TEXT, node_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+        CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '1');
+        INSERT INTO project VALUES (1, 'Migrated goal', 'idle', 1, NULL, NULL, '[]', NULL, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO budgets VALUES (1, 1, NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, '2026-01-01T00:00:00Z');
+        INSERT INTO sessions VALUES ('ses_main', 'main', NULL, NULL, '${root.replaceAll("'", "''")}', NULL, '[]', 0, 0, NULL, '2026-01-01T00:00:00Z');
+      `)
+      legacyV1.close()
+
+      const migrated = new ResearchLedger(root)
+      try {
+        const ver = migrated.db.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }
+        expect(ver.value).toBe("2")
+        const m = migrated.publish("ses_main", {
+          status: "complete",
+          summary: "metrics",
+          items: [{ itemId: "m", content: '{"x":1}' }],
+        })
+        const k = migrated.recordKnowledge("ses_main", {
+          kind: "claim",
+          statement: "x is 1",
+          checks: [{ ref: m.ref, path: "/x", op: "eq", value: 1 }],
+        })
+        expect(k.checks[0]?.result).toBe("consistent")
+        const bound = migrated.publish("ses_main", {
+          status: "complete",
+          summary: "bound",
+          knowledgeRefs: [`knowledge/${k.id}@1`],
+          items: [{ itemId: "r", content: "ok", knowledgeRefs: [`knowledge/${k.id}@1`] }],
+        })
+        expect(bound.publication.knowledgeRefs).toEqual([`knowledge/${k.id}@1`])
+        const rel = migrated.addRelation("ses_main", {
+          sourceRef: m.ref,
+          targetRef: `knowledge/${k.id}@1`,
+          label: "supports",
+          reviewKind: "recompute",
+          reviewResult: "supports",
+          limitations: ["seed=0"],
+        })
+        expect(rel.reviewKind).toBe("recompute")
+      } finally {
+        migrated.close()
+      }
+
+      // Unknown schema version rejects cleanly and closes handle.
+      const badDb = new Database(dbPath, { readwrite: true, create: false })
+      badDb.query("UPDATE meta SET value = '99' WHERE key = 'schema_version'").run()
+      badDb.close()
+      expect(() => new ResearchLedger(root)).toThrow(/Unsupported ledger schema v99/)
+    }
+
+    // 2. resolveInside accepts `..foo.md` inside root while still rejecting `..` and `../escape.md`.
+    const root = makeRoot()
+    expect(resolveInside(root, "..foo.md")).toContain("..foo.md")
+    expect(() => resolveInside(root, "..")).toThrow(/escapes allowed directory/)
+    expect(() => resolveInside(root, "../escape.md")).toThrow(/escapes allowed directory/)
+
+    // 3. Gate hardening: correct/none rejected, reword anti-wash + relation roll-forward, not_checkable blocks, recordUsage finite, legacy coexistence warning.
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Gate hardening", "ses_main", root)
+      ledger.startOrResume("ses_main")
+
+      // Legacy coexistence warning surfaces in buildSessionStatus without blocking v2 ledger.
+      writeFileSync(join(root, ".research", "state.sqlite3"), "legacy")
+      expect(buildSessionStatus(ledger, "ses_main").warning).toContain("state.sqlite3")
+
+      // Non-finite recordUsage is ignored safely.
+      ledger.recordUsage(Number.NaN, Number.POSITIVE_INFINITY)
+      expect(ledger.getBudget().usedTokens).toBe(0)
+      expect(ledger.getBudget().usedCost).toBe(0)
+
+      const mPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Metrics",
+        items: [{ itemId: "metrics", content: JSON.stringify({ acc: 0.9 }) }],
+      })
+      const reportPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Final report",
+        items: [{ itemId: "report", content: "Report body" }],
+      })
+
+      // not_checkable (missing JSON Pointer path) blocks answered conclusion!
+      const kNotCheckable = ledger.recordKnowledge("ses_main", {
+        kind: "claim",
+        statement: "Acc is 0.9",
+        checks: [{ ref: mPub.ref, path: "/nonexistent/acc", op: "eq", value: 0.9 }],
+      })
+      expect(kNotCheckable.checks[0]?.result).toBe("not_checkable")
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Should fail on not_checkable",
+          finalRef: reportPub.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/not_checkable/)
+
+      // reword cannot modify/drop checks.
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kNotCheckable.id}@1`,
+          changeKind: "reword",
+          checks: [],
+          reason: "try dropping checks via reword",
+        }),
+      ).toThrow(/reword 仅限措辞调整/)
+
+      // Fixing via correct unblocks.
+      ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kNotCheckable.id}@1`,
+        statement: "Acc is 0.90",
+        changeKind: "correct",
+        checks: [{ ref: mPub.ref, path: "/acc", op: "eq", value: 0.9 }],
+        reason: "fix pointer",
+      })
+
+      // correct / narrow reject affected_scope_mode='none'.
+      const kA = ledger.recordKnowledge("ses_main", { kind: "claim", statement: "Base claim A" })
+      const kB = ledger.recordKnowledge("ses_main", {
+        kind: "claim",
+        statement: "Derived B",
+        evidenceRefs: [`knowledge/${kA.id}@1`],
+      })
+      const kC = ledger.recordKnowledge("ses_main", { kind: "claim", statement: "Grounded C" })
+      ledger.addRelation("ses_main", {
+        sourceRef: `knowledge/${kC.id}@1`,
+        targetRef: `knowledge/${kA.id}@1`,
+        label: "grounded_in",
+      })
+      // Reword kC while active BEFORE kA is retracted: grounded_in rolls forward to kC@2!
+      const kCv2 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kC.id}@1`,
+        statement: "Grounded C (reworded)",
+        changeKind: "reword",
+        reason: "polish wording",
+      })
+      expect(kCv2.status).toBe("active")
+
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kA.id}@1`,
+          statement: "Base claim A fixed",
+          changeKind: "correct",
+          affectedScopeMode: "none",
+          reason: "illegal none on correct",
+        }),
+      ).toThrow(/affected_scope_mode='none'/)
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kA.id}@1`,
+          statement: "Base claim A narrowed",
+          changeKind: "narrow",
+          affectedScopeMode: "none",
+          reason: "illegal none on narrow",
+        }),
+      ).toThrow(/affected_scope_mode='none'/)
+
+      // Retract kA => challenges BOTH kB@1 AND reworded kC@2!
+      const kARetracted = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kA.id}@1`,
+        changeKind: "retract",
+        reason: "contaminated",
+      })
+      expect(kARetracted.affected.knowledge).toContain(`knowledge/${kB.id}@1`)
+      expect(kARetracted.affected.knowledge).toContain(`knowledge/${kC.id}@2`)
+
+      // Attempting reword on challenged kB@1 and kC@2 MUST NOT wash away challenged or impactedBy!
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kB.id}@1`,
+          statement: "Derived B reworded",
+          changeKind: "reword",
+          status: "active",
+          reason: "try wash",
+        }),
+      ).toThrow(/reword 不能解除 challenged/)
+      const kBv2 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kB.id}@1`,
+        statement: "Derived B reworded",
+        changeKind: "reword",
+        reason: "polish while challenged",
+      })
+      expect(kBv2.status).toBe("challenged")
+      expect(kBv2.impactedBy.length).toBeGreaterThan(0)
+
+      // No-op correct on challenged kC@2 is rejected.
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kC.id}@2`,
+          changeKind: "correct",
+          reason: "rubber stamp",
+        }),
+      ).toThrow(/必须包含实质性/)
+
+      // Correcting kB@2 while STILL citing retracted kA@1 in evidenceRefs stays challenged!
+      const kBv3 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kB.id}@2`,
+        statement: "Derived B edited without replacing retracted evidence",
+        changeKind: "correct",
+        reason: "still cites kA@1",
+      })
+      expect(kBv3.status).toBe("challenged")
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Blocked while reworded/stale challenges remain",
+          finalRef: reportPub.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/未处置的异议/)
+
+      // Legitimate substantive correction replacing evidence resolves both => conclude succeeds (no deadlock!).
+      const kBv4 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kB.id}@3`,
+        statement: "Derived B re-verified on clean metrics",
+        evidenceRefs: [mPub.ref],
+        changeKind: "correct",
+        reason: "re-verified independently",
+      })
+      expect(kBv4.status).toBe("active")
+      const kCv3 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kC.id}@2`,
+        statement: "Grounded C re-verified on clean metrics",
+        evidenceRefs: [mPub.ref],
+        changeKind: "correct",
+        reason: "re-verified independently",
+      })
+      expect(kCv3.status).toBe("active")
+      const ok = ledger.conclude("ses_main", {
+        summary: "Clean after genuine fixes",
+        finalRef: reportPub.ref,
+        outcome: "answered",
+        gaps: [],
+        review: { status: "unreviewed", refs: [], limitations: ["none"] },
+      })
+      expect(ok.conclusion.outcome).toBe("answered")
     } finally {
       ledger.close()
     }

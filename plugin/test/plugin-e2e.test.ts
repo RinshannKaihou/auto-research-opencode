@@ -585,6 +585,14 @@ describe("plugin/index.ts end-to-end", () => {
       expect(retracted.status).toBe("retracted")
       expect(retracted.affected.knowledge).toContain(`knowledge/${k2.id}@1`)
       expect(retracted.affected.publications).toContain(`pub/${reportPub.publication.id}`)
+
+      // Step events without any event/message/step ID do not collide on an empty dedup key.
+      host.events.push({ type: "session.step.ended", data: { sessionID: "ses_main", tokens: { input: 100, output: 50 }, cost: 0.05 } })
+      host.events.push({ type: "session.step.ended", data: { sessionID: "ses_main", tokens: { input: 200, output: 50 }, cost: 0.07 } })
+      await host.flush()
+      const ov = await host.rpc.board({ view: "overview", directory: root, sessionID: "ses_main" })
+      expect(ov.budget.usedTokens).toBe(400)
+      expect(ov.budget.usedCost).toBeCloseTo(0.12, 6)
     } finally {
       await host.dispose?.()
     }

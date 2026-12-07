@@ -4,17 +4,17 @@
 
 基于 `v0.2.11` 进行全量精简重构（生产代码较 `v0.2.11` 的 32,048 行缩减 **~74%**，不再依赖本地 Python 运行时）：
 
-- **单进程 TypeScript / Bun + `bun:sqlite` 架构**：移除 Python 后端（`src/auto_research/`）、132 个 stdio JSONL RPC 及打包同步脚本；Server 插件直接通过 `bun:sqlite` 同步事务管理 `<项目>/.research/ledger.sqlite3`（11 张表，WAL 模式）与 `~/.local/share/auto-research-opencode/registry-v1.sqlite3`。
-- **存储断代与旧库保护（Breaking）**：不再内置 `schema5`–`16` 与 DSH 0.6.11 原地自动升级；检测到旧版 `.research/state.sqlite3` 且无新版 `ledger.sqlite3` 时拒绝静默建新库并明确报错提示。
-- **10 个正交研究工具与保留的核心保障**：
-  - 保留主协调只读边界与 12/20/4 循环守卫、节点隔离工作区与后台 `shell` 等待、只读/盲评专家与 5min stall / 60min cap 补问安全不变量、4 维预算（`turns`/`nodes`/`seconds`/`cost`）与条件 `budget_snapshot`、单轨 `tail` 上下文与 `ephemeral` 缓存断点、`export_to` 原子导出与 SHA-256 校验。
-  - 保留可验证主张闭环：JSON 字段检查 `checks[]`（RFC 6901 + `eq`/`approx`/`lt`/`le`/`gt`/`ge`）、发布物 `knowledge_refs` 绑定、依据（`grounded_in`/`depends_on`）与动因（`motivated_by`）区分及结构化审阅关系元数据、以及知识 `retract`/`correct`/`narrow` 跨历史版本反向 BFS 影响传播与结项门禁。
+- **单进程 TypeScript / Bun + `bun:sqlite` 架构**：移除 Python 后端（`src/auto_research/`）、133 个 stdio JSONL RPC 及打包同步脚本；Server 插件直接通过 `bun:sqlite` `BEGIN IMMEDIATE` 同步事务管理 `<项目>/.research/ledger.sqlite3`（Schema v2，14 张表，WAL 模式；自动幂等升级早期 alpha 的 Schema v1 库）与 `~/.local/share/auto-research-opencode/registry-v1.sqlite3`。
+- **存储断代与旧库保护（Breaking）**：不再内置 `schema5`–`16` 与 DSH 0.6.11 原地自动升级；检测到旧版 `.research/state.sqlite3` 且无新版 `ledger.sqlite3` 时拒绝静默建新库并明确报错提示，二者并存时在状态栏与启动输出中显式警告。
+- **10 个正交研究工具与保留的核心保障**（由旧版 27 个工具收口）：
+  - 保留主协调只读边界与 12/20/4 循环守卫、节点隔离工作区与后台 `shell` 等待、只读/盲评专家与 5min stall / 60min cap 补问安全不变量、4 维预算（`turns`/`nodes`/`seconds`/`cost`）与条件 `budget_snapshot`、单轨 `tail` 上下文（静态 `system` 不含易变状态以保持 KV 缓存）与 `ephemeral` 缓存断点、`export_to` 原子导出与 SHA-256 校验。
+  - 保留可验证主张闭环：JSON 字段检查 `checks[]`（RFC 6901 + `eq`/`approx`/`lt`/`le`/`gt`/`ge`，`inconsistent` 与 `not_checkable` 均拦截 `answered` 结项）、发布物 `knowledge_refs` 绑定、依据（`grounded_in`/`depends_on`）与动因（`motivated_by`）区分及结构化审阅关系元数据、以及知识 `retract`/`correct`/`narrow` 跨历史版本反向 BFS 影响传播（禁止声明 `affected_scope_mode="none"`；`reword` 严守纯文案并继承挑战状态与前滚关系）。
   - TUI 看板精简为 3 视图只读看板（`1 概览 / 2 节点 / 3 产物` + 全屏 Markdown 阅读器，支持整份发布自动展开、多文件 `Tab` 切换与超 256 KB 报告 `n` 键续读）。
 - **语义变更与有意移除项（Breaking）**：
   - `research_propose`（含 `action="close"`）收归 `main` 专属；立项必填项简化为 `question`。
   - `research_finish.state` 改为 `done | blocked | failed`；`research_wait` 新增 `ask_user`/`options` 承接向用户提问；`research_conclude` 收口为单一必填契约（移除 `draft_id`）。
-  - 移除 E3 多路线探索 6 工具子系统（保留 `route_tag` 与 `depends_on`）、evidence-v1 结论草案/自动附录、`research_snapshot`（`S-xxx#path`）、`research_consume`、`workspace-probe`、`maintenance_cli` 及外部 TLA+/TLC 脚本（专家安全回归并入 `make test` 的 Bun 测试套件）。
-  - 宿主兼容声明沿用既有决议：`@opencode/plugin` 与 `@opencode/theme` 仍固定 `2.2.5`，隔离冒烟另在 `opencode v2.4.1`（Bun `1.4.4`）验证。
+  - 移除 E3 多路线探索 4 工具子系统（`research_exploration`/`research_scope`/`research_route`/`research_decide`，保留 `route_tag` 与 `depends_on`）、evidence-v1 结论草案/自动附录（`research_prepare_conclusion`）、审阅义务与销项工具（`research_dispose`/`research_narrow_scope`/`research_review_scope`）、checkpoint 投递回执 CAS、`execution_refs`/`preserve_sources` 执行来源追踪、`research_snapshot`（`S-xxx#path`）、`research_consume`、`workspace-probe`、`maintenance_cli`、旧管理子命令（`takeover`/`detach`/`exploration`/`recover`），以及外部 TLA+/TLC 形式化脚本（改为 `make test` 内置 Bun 并发回归，仅覆盖指定交错场景，不等同于 TLC 全状态空间穷举）。
+  - 宿主兼容声明沿用既有决议（M9）：以 OpenCode 2.2.5 为最低与已验证基线，早期 2.0.18 历史测试不代表当前协议兼容该版本，`@opencode/plugin` 与 `@opencode/theme` 仍固定 `2.2.5`；本分支另在隔离 `opencode v2.4.1`（Bun `1.4.4`）完成基础冒烟实测，不代表扩大正式兼容范围。
 
 ## v0.2.11 · 2026-12-04
 

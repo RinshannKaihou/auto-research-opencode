@@ -105,15 +105,16 @@ export function resolveInside(baseDir: string, rawPath: string): string {
     throw new ResearchError("invalid_path", "File path contains null byte")
   }
   const base = canonicalPath(baseDir)
+  const escapes = (r: string) => r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r)
   const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(base, rawPath)
   const rel = relative(base, candidate)
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (escapes(rel)) {
     throw new ResearchError("path_outside_root", `Path escapes allowed directory: ${rawPath}`)
   }
   if (existsSync(candidate)) {
     const real = canonicalPath(candidate)
     const realRel = relative(base, real)
-    if (realRel.startsWith("..") || isAbsolute(realRel)) {
+    if (escapes(realRel)) {
       throw new ResearchError("path_outside_root", `Symlink escapes allowed directory: ${rawPath}`)
     }
   }

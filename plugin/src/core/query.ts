@@ -5,6 +5,7 @@
 import { parseRef, readObjectSlice } from "./artifacts"
 import { computeBudgetSnapshot } from "./budget"
 import type { ResearchLedger } from "./ledger"
+import { hasCoexistingLegacyLedger } from "./registry"
 import {
   ResearchError,
   type BoardNodesView,
@@ -123,6 +124,11 @@ export function buildSessionStatus(ledger: ResearchLedger, sessionId: string, wa
   const pubs = ledger.listPublications()
   const knowledge = ledger.listLatestKnowledge()
   const budget = computeBudgetSnapshot(ledger.getBudget())
+  const effectiveWarning =
+    warning ??
+    (hasCoexistingLegacyLedger(ledger.root)
+      ? "检测到旧版 .research/state.sqlite3 并存（已忽略，当前读写 v1/v2 ledger.sqlite3）"
+      : undefined)
   return {
     associated: true,
     root: ledger.root,
@@ -144,7 +150,7 @@ export function buildSessionStatus(ledger: ResearchLedger, sessionId: string, wa
       finished: tasks.filter((t) => ["done", "blocked", "failed"].includes(t.status)).length,
     },
     budget,
-    ...(warning ? { warning } : {}),
+    ...(effectiveWarning ? { warning: effectiveWarning } : {}),
   }
 }
 

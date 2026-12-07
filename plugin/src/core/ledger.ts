@@ -1,5 +1,5 @@
 /**
- * Single-owner SQLite research ledger (Schema v1, 11 tables, WAL, synchronous transactions).
+ * Single-owner SQLite research ledger (Schema v2, 14 tables, WAL, immediate transactions).
  * Owns all durable research state inside `<root>/.research/ledger.sqlite3`.
  */
 import { Database } from "bun:sqlite"
@@ -65,9 +65,10 @@ import {
 } from "./types"
 
 const SCHEMA_SQL = `
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -290,32 +291,55 @@ export class ResearchLedger {
   readonly dbPath: string
   readonly db: Database
 
-  constructor(root: string, options: { readonly?: boolean; create?: boolean } = {}) {
+  constructor(root: string, options: { create?: boolean } = {}) {
     this.root = canonicalPath(root)
     this.dbPath = ledgerPathFor(this.root)
-    if (options.readonly) {
-      if (!existsSync(this.dbPath)) {
-        if (existsSync(legacyLedgerPathFor(this.root))) throw legacyLedgerError(this.root)
-        throw new ResearchError("project_not_found", `No research ledger at ${this.root}`)
-      }
-      this.db = new Database(this.dbPath, { readonly: true })
-      return
-    }
     if (!existsSync(this.dbPath) && existsSync(legacyLedgerPathFor(this.root))) {
       throw legacyLedgerError(this.root)
     }
     if (options.create !== false) mkdirSync(dirname(this.dbPath), { recursive: true })
     this.db = new Database(this.dbPath, { readwrite: true, create: options.create !== false })
-    this.db.exec(SCHEMA_SQL)
-    const ver = this.db.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string } | null
-    if (!ver) {
-      this.db.query("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION))
-    } else if (Number(ver.value) !== SCHEMA_VERSION) {
-      throw new ResearchError(
-        "schema_mismatch",
-        `Unsupported ledger schema v${ver.value} (expected v${SCHEMA_VERSION}); migrate legacy databases offline.`,
-      )
+    try {
+      this.db.exec(SCHEMA_SQL)
+      this.tx(() => {
+        const ver = this.db.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string } | null
+        if (!ver) {
+          this.db.query("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION))
+        } else if (Number(ver.value) === 1) {
+          this.migrateV1ToV2InTx()
+        } else if (Number(ver.value) !== SCHEMA_VERSION) {
+          throw new ResearchError(
+            "schema_mismatch",
+            `Unsupported ledger schema v${ver.value} (expected v${SCHEMA_VERSION}); migrate legacy databases offline.`,
+          )
+        }
+      })
+    } catch (error) {
+      try {
+        this.db.close()
+      } catch {}
+      throw error
     }
+  }
+
+  private migrateV1ToV2InTx(): void {
+    const additions: [string, string, string][] = [
+      ["publications", "knowledge_refs_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["publication_items", "knowledge_refs_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["knowledge", "checks_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["knowledge", "change_kind", "TEXT"],
+      ["knowledge", "impacted_by_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["relations", "review_kind", "TEXT"],
+      ["relations", "review_result", "TEXT"],
+      ["relations", "limitations_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ]
+    for (const [table, col, ddl] of additions) {
+      const cols = this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]
+      if (!cols.some((c) => c.name === col)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`)
+      }
+    }
+    this.db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(SCHEMA_VERSION))
   }
 
   close(): void {
@@ -323,7 +347,7 @@ export class ResearchLedger {
   }
 
   private tx<T>(fn: () => T): T {
-    return this.db.transaction(fn)()
+    return this.db.transaction(fn).immediate()
   }
 
   private nextId(prefix: string, name: string): string {
@@ -453,10 +477,21 @@ export class ResearchLedger {
       for (const sess of allSessions) {
         if (sess.role === "specialist") continue
         if (sess.pauseReason === "finished") continue
+        if (mode === "reopened" && sess.sessionId === mainSessionId) {
+          this.db
+            .query(
+              "UPDATE sessions SET pause_reason = NULL, waiting_json = '[]', idle_turns = 0, error_streak = 0, updated_at = ? WHERE session_id = ?",
+            )
+            .run(now, sess.sessionId)
+          resumedSessions.push(sess.sessionId)
+          mainNeedsTurn = true
+          continue
+        }
         let taskWasPaused = false
         if (sess.role === "node" && sess.taskId) {
           const task = this.getTask(sess.taskId)
           if (!task || !["running", "paused"].includes(task.status)) continue
+          if (mode === "reopened" && task.generation !== generation) continue
           if (task.status === "paused") {
             taskWasPaused = true
             this.db.query("UPDATE tasks SET status = 'running' WHERE id = ?").run(task.id)
@@ -935,6 +970,19 @@ export class ResearchLedger {
       })
       const pubs = this.listPublications(sess.nodeId).map((p) => `pub/${p.id}`)
       return { task: this.getTask(task.id)!, node: this.getNode(sess.nodeId)!, publications: pubs }
+    })
+  }
+
+  pauseTask(taskId: string, sessionId: string, pauseReason: string): void {
+    this.tx(() => {
+      const now = nowIso()
+      const task = this.getTask(taskId)
+      if (task && task.status === "running") {
+        this.db.query("UPDATE tasks SET status = 'paused', shell_id = NULL, shell_call_id = NULL WHERE id = ?").run(taskId)
+      }
+      this.db
+        .query("UPDATE sessions SET pause_reason = ?, waiting_json = '[]', updated_at = ? WHERE session_id = ?")
+        .run(pauseReason, now, sessionId)
     })
   }
 
@@ -1422,6 +1470,30 @@ export class ResearchLedger {
     return { knowledge: challengedKnowledge, publications: [...affectedPubs] }
   }
 
+  private findInvalidatedKnowledgeRefsInTx(refs: string[]): string[] {
+    const stale: string[] = []
+    for (const raw of refs) {
+      try {
+        const kp = parseRef(raw)
+        if (kp.kind !== "knowledge") continue
+        const latest = this.getKnowledge(kp.id)
+        if (!latest) continue
+        const invalidatedSincePin =
+          kp.rev !== undefined &&
+          latest.rev > kp.rev &&
+          Boolean(
+            this.db
+              .query("SELECT 1 FROM knowledge WHERE id = ? AND rev > ? AND change_kind IN ('retract', 'correct', 'narrow') LIMIT 1")
+              .get(kp.id, kp.rev),
+          )
+        if (latest.status === "retracted" || latest.status === "challenged" || invalidatedSincePin) {
+          stale.push(raw)
+        }
+      } catch {}
+    }
+    return stale
+  }
+
   reviseKnowledge(
     sessionId: string,
     input: {
@@ -1446,6 +1518,14 @@ export class ResearchLedger {
       throw new ResearchError("invalid_change", `非法 affected_scope_mode：${input.affectedScopeMode}`)
     }
 
+    // Pre-evaluate field checks outside the SQLite write lock so file I/O + JSON parsing never stalls writers.
+    let preEvaluatedChecks: FieldCheckResult[] | undefined
+    if (input.checks !== undefined && input.changeKind !== "reword") {
+      const preview = this.getKnowledge(parsed.id)
+      if (!preview) throw new ResearchError("not_found", `知识条目不存在：${parsed.id}`)
+      preEvaluatedChecks = evaluateFieldChecks(this.root, preview.kind, input.checks, (r) => this.resolveObjectSha(r))
+    }
+
     return this.tx(() => {
       const project = this.requireProject()
       const sess = this.getSession(sessionId)
@@ -1460,10 +1540,60 @@ export class ResearchLedger {
       if (input.status === "retracted" && input.changeKind && input.changeKind !== "retract") {
         throw new ResearchError("invalid_change", "撤回知识必须使用 change_kind='retract'")
       }
-      const changeKind: ChangeKind = retracts ? "retract" : (input.changeKind ?? "reword")
-      const nextStatus: KnowledgeStatus = retracts ? "retracted" : (input.status ?? "active")
-      if (retracts && input.affectedScopeMode === "none") {
-        throw new ResearchError("invalid_change", "撤回知识不能声明 affected_scope_mode='none'")
+      const nextStatement = (input.statement ?? current.statement).trim()
+      if (!nextStatement) throw new ResearchError("invalid_statement", "知识内容 statement 不能为空")
+      const nextConditions = input.conditions !== undefined ? input.conditions : current.conditions
+      const nextEvidenceRefs = input.evidenceRefs ?? current.evidenceRefs
+      const hasSubstantiveEdit =
+        nextStatement !== current.statement ||
+        nextConditions !== current.conditions ||
+        JSON.stringify(nextEvidenceRefs) !== JSON.stringify(current.evidenceRefs) ||
+        input.checks !== undefined
+
+      // Default omitted changeKind to "correct" when substantive fields change, matching v0.2.11 semantics.
+      const changeKind: ChangeKind = retracts
+        ? "retract"
+        : (input.changeKind ?? (hasSubstantiveEdit ? "correct" : "reword"))
+      if (changeKind !== "reword" && input.affectedScopeMode === "none") {
+        throw new ResearchError("invalid_change", `${changeKind} 修订不能声明 affected_scope_mode='none'`)
+      }
+
+      let nextStatus: KnowledgeStatus
+      let nextImpactedBy: ImpactTrace[] = []
+      if (retracts) {
+        nextStatus = "retracted"
+      } else if (changeKind === "reword") {
+        if (
+          nextConditions !== current.conditions ||
+          JSON.stringify(nextEvidenceRefs) !== JSON.stringify(current.evidenceRefs) ||
+          input.checks !== undefined
+        ) {
+          throw new ResearchError("invalid_change", "reword 仅限措辞调整，不能修改 conditions / evidence_refs / checks；请改用 correct 或 narrow")
+        }
+        if (current.status === "challenged") {
+          if (input.status === "active") {
+            throw new ResearchError("invalid_change", "reword 不能解除 challenged 状态；请用 correct / narrow 实质修正或 retract 撤回")
+          }
+          nextStatus = input.status ?? "challenged"
+          nextImpactedBy = current.impactedBy
+        } else {
+          nextStatus = input.status ?? "active"
+        }
+      } else {
+        // correct / narrow
+        nextStatus = input.status ?? "active"
+        if (current.status === "challenged" && nextStatus === "active") {
+          if (!hasSubstantiveEdit) {
+            throw new ResearchError("invalid_change", `${changeKind} 解除 challenged 必须包含实质性的陈述、条件、依据或字段检查修订`)
+          }
+          const stillStale = this.findInvalidatedKnowledgeRefsInTx(nextEvidenceRefs)
+          if (stillStale.length) {
+            nextStatus = "challenged"
+            nextImpactedBy = current.impactedBy.length
+              ? current.impactedBy
+              : stillStale.map((r) => ({ from: r, changeKind, via: "evidence_refs" }))
+          }
+        }
       }
 
       let scopeMode: AffectedScopeMode =
@@ -1505,33 +1635,62 @@ export class ResearchLedger {
       }
 
       const nextChecks: FieldCheckResult[] =
-        input.checks !== undefined
-          ? evaluateFieldChecks(this.root, current.kind, input.checks, (r) => this.resolveObjectSha(r))
-          : nextStatus === "retracted"
-            ? []
-            : current.checks
+        preEvaluatedChecks !== undefined ? preEvaluatedChecks : nextStatus === "retracted" ? [] : current.checks
 
       const nextRev = current.rev + 1
+      const oldRef = `knowledge/${current.id}@${current.rev}`
+      const newRef = `knowledge/${current.id}@${nextRev}`
       const now = nowIso()
       this.db.query("UPDATE knowledge SET status = 'superseded' WHERE id = ? AND rev = ?").run(current.id, current.rev)
       this.db
         .query(
           `INSERT INTO knowledge (id, rev, kind, statement, conditions, evidence_refs_json, checks_json, change_kind, impacted_by_json, status, author_node_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           current.id,
           nextRev,
           current.kind,
-          (input.statement ?? current.statement).trim(),
-          input.conditions !== undefined ? input.conditions : current.conditions,
-          JSON.stringify(input.evidenceRefs ?? current.evidenceRefs),
+          nextStatement,
+          nextConditions,
+          JSON.stringify(nextEvidenceRefs),
           JSON.stringify(nextChecks),
           changeKind,
+          JSON.stringify(nextImpactedBy),
           nextStatus,
           sess.nodeId,
           now,
         )
+
+      // Editorial reword preserves outgoing evidential links and incoming challenges onto the new revision.
+      if (changeKind === "reword") {
+        const carryOut = this.db
+          .query(
+            "SELECT target_ref, label, review_kind, review_result, limitations_json, note, author_node_id FROM relations WHERE source_ref = ? AND label IN ('grounded_in', 'depends_on')",
+          )
+          .all(oldRef) as any[]
+        for (const r of carryOut) {
+          this.db
+            .query(
+              `INSERT INTO relations (source_ref, target_ref, label, review_kind, review_result, limitations_json, note, author_node_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(newRef, r.target_ref, r.label, r.review_kind, r.review_result, r.limitations_json, r.note, r.author_node_id, now)
+        }
+        const carryChallenges = this.db
+          .query(
+            "SELECT source_ref, label, review_kind, review_result, limitations_json, note, author_node_id FROM relations WHERE target_ref = ? AND (label = 'challenges' OR review_result = 'challenges')",
+          )
+          .all(oldRef) as any[]
+        for (const r of carryChallenges) {
+          this.db
+            .query(
+              `INSERT INTO relations (source_ref, target_ref, label, review_kind, review_result, limitations_json, note, author_node_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(r.source_ref, newRef, r.label, r.review_kind, r.review_result, r.limitations_json, r.note, r.author_node_id, now)
+        }
+      }
 
       let rootRefs: string[] = []
       if (scopeMode === "versions") {
@@ -1542,7 +1701,7 @@ export class ResearchLedger {
           .all(current.id, nextRev) as { rev: number }[]
         rootRefs = priorRows.map((r) => `knowledge/${current.id}@${r.rev}`)
       }
-      const affected = this.propagateImpactInTx(current.id, `knowledge/${current.id}@${nextRev}`, rootRefs, changeKind)
+      const affected = this.propagateImpactInTx(current.id, newRef, rootRefs, changeKind)
 
       this.appendEventInTx(project.generation, sessionId, sess.nodeId, "knowledge.revised", {
         id: current.id,
@@ -1916,7 +2075,9 @@ export class ResearchLedger {
       const project = this.requireProject()
       const sess = this.getSession(sessionId)
       if (!sess || sess.role !== "main") throw new ResearchError("role_violation", "仅主协调会话可调用 research_conclude")
-      const activeTasks = this.listTasks({ status: ["running", "queued"] })
+      const activeTasks = this.listTasks({ status: ["running", "queued", "paused"] }).filter(
+        (t) => t.status !== "paused" || t.generation === project.generation,
+      )
       if (activeTasks.length) {
         throw new ResearchError("active_tasks_exist", `仍有未结束的节点任务（${activeTasks.map((t) => t.id).join(", ")}），无法结项`)
       }
@@ -1960,13 +2121,19 @@ export class ResearchLedger {
             `SELECT id FROM relations WHERE (label = 'challenges' OR review_result = 'challenges') AND target_ref IN (${placeholders}) LIMIT 1`,
           )
           .get(...targetList)
-        const inconsistentChecks = this.listLatestKnowledge({ status: "active" }).filter((k) =>
-          k.checks.some((c) => c.result === "inconsistent"),
+        const failedChecks = this.listLatestKnowledge({ status: "active" }).filter((k) =>
+          k.checks.some((c) => c.result !== "consistent"),
         )
-        if (inconsistentChecks.length) {
+        if (failedChecks.length) {
+          const detail = failedChecks
+            .map((k) => {
+              const verdicts = [...new Set(k.checks.filter((c) => c.result !== "consistent").map((c) => c.result))].join("/")
+              return `knowledge/${k.id}@${k.rev}(${verdicts})`
+            })
+            .join(", ")
           throw new ResearchError(
             "inconsistent_field_checks",
-            `存在字段检查不一致的主张（${inconsistentChecks.map((k) => `knowledge/${k.id}@${k.rev}`).join(", ")}）；请先核实并修订，或将 outcome 设为 partial。`,
+            `存在字段检查不一致或无法核验的主张（${detail}）；请先核实并修订，或将 outcome 设为 partial。`,
           )
         }
         // Check pinned knowledge_refs bound to final_ref's publication/items for retracted or invalidated versions.
@@ -1974,26 +2141,7 @@ export class ResearchLedger {
         for (const item of finalItems) {
           for (const kr of item.knowledgeRefs) boundKnowRefs.add(kr)
         }
-        const staleBound: string[] = []
-        for (const kr of boundKnowRefs) {
-          try {
-            const kp = parseRef(kr)
-            if (kp.kind !== "knowledge") continue
-            const latest = this.getKnowledge(kp.id)
-            if (!latest) continue
-            const invalidatedSincePin =
-              kp.rev !== undefined &&
-              latest.rev > kp.rev &&
-              Boolean(
-                this.db
-                  .query("SELECT 1 FROM knowledge WHERE id = ? AND rev > ? AND change_kind IN ('retract', 'correct', 'narrow') LIMIT 1")
-                  .get(kp.id, kp.rev),
-              )
-            if (latest.status === "retracted" || latest.status === "challenged" || invalidatedSincePin) {
-              staleBound.push(kr)
-            }
-          } catch {}
-        }
+        const staleBound = this.findInvalidatedKnowledgeRefsInTx([...boundKnowRefs])
         if (challengedKnowledge.length || directChallenge || staleBound.length) {
           const detail = staleBound.length ? `（最终成稿绑定了已撤回/已变更/受质疑主张：${staleBound.join(", ")}）` : ""
           throw new ResearchError(
@@ -2170,10 +2318,12 @@ export class ResearchLedger {
   }
 
   recordUsage(tokens: number, cost: number): BudgetState {
-    if (tokens <= 0 && cost <= 0) return this.getBudget()
+    const safeTokens = Number.isFinite(tokens) && tokens > 0 ? Math.round(tokens) : 0
+    const safeCost = Number.isFinite(cost) && cost > 0 ? cost : 0
+    if (safeTokens <= 0 && safeCost <= 0) return this.getBudget()
     this.db
       .query("UPDATE budgets SET used_tokens = used_tokens + ?, used_cost = used_cost + ?, updated_at = ? WHERE id = 1")
-      .run(Math.max(0, Math.round(tokens)), Math.max(0, cost), nowIso())
+      .run(safeTokens, safeCost, nowIso())
     return this.getBudget()
   }
 

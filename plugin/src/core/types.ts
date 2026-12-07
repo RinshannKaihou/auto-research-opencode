@@ -30,7 +30,7 @@ export type ConclusionOutcome = "answered" | "partial" | "unresolved"
 export type ReviewStatus = "unreviewed" | "partial" | "reviewed"
 export type PublicationStatus = "complete" | "partial"
 
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 export const LEDGER_DIR = ".research"
 export const LEDGER_FILE = "ledger.sqlite3"
 export const LEGACY_LEDGER_FILE = "state.sqlite3"

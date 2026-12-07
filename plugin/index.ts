@@ -277,10 +277,13 @@ export default Plugin.define({
         if (callId) engine.onShellAfter(sessionID, callId, false, null)
       } else if (type === "session.step.ended" || type === "session.step.failed" || type === "session.usage.recorded") {
         const data = event.data ?? {}
-        const key = `${type}:${sessionID}:${event.id ?? data.assistantMessageID ?? data.stepID ?? ""}`
-        if (!seenUsageKeys.has(key)) {
-          seenUsageKeys.add(key)
-          if (seenUsageKeys.size > 4096) seenUsageKeys.clear()
+        const dedupId = event.id ?? data.assistantMessageID ?? data.stepID
+        const key = dedupId !== undefined && dedupId !== null && String(dedupId) ? `${type}:${sessionID}:${String(dedupId)}` : null
+        if (!key || !seenUsageKeys.has(key)) {
+          if (key) {
+            seenUsageKeys.add(key)
+            if (seenUsageKeys.size > 4096) seenUsageKeys.clear()
+          }
           const tokens = parseTokenCount(data.tokens ?? data.usage)
           const cost = parseCost(data.cost ?? data.usage?.cost)
           if (tokens > 0 || cost > 0) {

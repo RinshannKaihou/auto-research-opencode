@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ResearchLedger } from "../src/core/ledger"
 import { parseResearchCommand } from "../src/runtime/commands"
 import { buildSessionContext, markHistoryCacheBoundary, researchStateMessage } from "../src/runtime/context"
 import { CoordinatorLoopGuard, sessionTitle } from "../src/runtime/guards"
+import { StoreHub } from "../src/runtime/store-hub"
 import { TOOL_NAMES, TOOLS, keepsTool, validateArgs } from "../src/runtime/tools"
 
 const tempDirs: string[] = []
@@ -47,8 +48,36 @@ describe("context, ten tools, guards, and commands", () => {
       const tailMsg = researchStateMessage([ctx2.volatile])
       expect(tailMsg.role).toBe("user")
       expect(tailMsg.content[0]!.text).toContain("<research_state>")
+
+      // Static system prefix stays byte-for-byte invariant across state, wind_down, pause, and generation transitions.
+      const baselineStable = ctx1.stable
+      expect(ctx2.stable).toBe(baselineStable)
+      for (let i = 0; i < 8; i++) ledger.reserveTurn()
+      const ctxWindDown = buildSessionContext(ledger, "ses_main")!
+      expect(ctxWindDown.stable).toBe(baselineStable)
+      expect(ctxWindDown.volatile).toContain("## wind_down")
+      ledger.pauseProject("user_pause", "ses_main")
+      const ctxPaused = buildSessionContext(ledger, "ses_main")!
+      expect(ctxPaused.stable).toBe(baselineStable)
+      expect(ctxPaused.volatile).toContain("## control_instructions")
+      ledger.stopProject("ses_main")
+      ledger.startOrResume("ses_main")
+      const ctxGen2 = buildSessionContext(ledger, "ses_main")!
+      expect(ctxGen2.stable).toBe(baselineStable)
+      expect(ctxGen2.volatile).toContain('"generation":2')
     } finally {
       ledger.close()
+    }
+
+    // StoreHub.openLedger(..., false) surfaces legacy_ledger_detected before generic project_not_found.
+    const legacyDir = makeRoot()
+    mkdirSync(join(legacyDir, ".research"), { recursive: true })
+    writeFileSync(join(legacyDir, ".research", "state.sqlite3"), "legacy")
+    const hub = new StoreHub(legacyDir, join(legacyDir, "reg.sqlite3"))
+    try {
+      expect(() => hub.openLedger(legacyDir, false)).toThrow(/旧版 v0\.2\.x/)
+    } finally {
+      hub.closeAll()
     }
   })
 

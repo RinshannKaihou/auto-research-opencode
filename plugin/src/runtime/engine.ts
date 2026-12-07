@@ -7,7 +7,7 @@
 import { randomUUID } from "node:crypto"
 import { appendObservation, checkBudgetExhausted, formatBudgetText } from "../core/budget"
 import type { ConcludeInput } from "../core/ledger"
-import { findLegacyProjectRoot, legacyLedgerError } from "../core/registry"
+import { findLegacyProjectRoot, hasCoexistingLegacyLedger, legacyLedgerError } from "../core/registry"
 import {
   ResearchError,
   type BudgetLimits,
@@ -236,12 +236,19 @@ export class ResearchEngine {
 
     const label = mode === "started" ? "已启动自主研究" : mode === "reopened" ? `已开启第 ${project.generation} 代研究` : "已恢复自主研究"
     const warn = sendErrors.length ? `（部分会话提交失败，已标记可重试：${sendErrors[0]!.error}）` : ""
-    return { sessionID: targetSession, message: `${label}：${project.goal}${warn}` }
+    const legacyNote = hasCoexistingLegacyLedger(existing.root)
+      ? "\n提示：目录同时存在旧版 .research/state.sqlite3（已忽略，当前读写 v1/v2 ledger.sqlite3）。"
+      : ""
+    return { sessionID: targetSession, message: `${label}：${project.goal}${warn}${legacyNote}` }
   }
 
   async pause(sessionId: string | null, directory: string): Promise<CommandResult> {
     const ledger = sessionId ? this.hub.ledgerForSession(sessionId).ledger : this.hub.findLedger(directory)
-    if (!ledger) throw new ResearchError("project_not_found", "当前目录没有研究项目")
+    if (!ledger) {
+      const legacyRoot = findLegacyProjectRoot(directory)
+      if (legacyRoot) throw legacyLedgerError(legacyRoot)
+      throw new ResearchError("project_not_found", "当前目录没有研究项目")
+    }
     ledger.pauseProject("user_pause", sessionId)
     this.clearDeadline(ledger.root)
     this.hub.notifyChanged(ledger.root)
@@ -250,12 +257,23 @@ export class ResearchEngine {
 
   async stop(sessionId: string | null, directory: string): Promise<CommandResult> {
     const ledger = sessionId ? this.hub.ledgerForSession(sessionId).ledger : this.hub.findLedger(directory)
-    if (!ledger) throw new ResearchError("project_not_found", "当前目录没有研究项目")
+    if (!ledger) {
+      const legacyRoot = findLegacyProjectRoot(directory)
+      if (legacyRoot) throw legacyLedgerError(legacyRoot)
+      throw new ResearchError("project_not_found", "当前目录没有研究项目")
+    }
     const { cancelledTasks, activeSessions } = ledger.stopProject(sessionId)
     this.clearDeadline(ledger.root)
     for (const sid of activeSessions) this.expectedInterrupts.add(sid)
     await Promise.all([
-      ...activeSessions.map((sid) => this.host.interrupt(sid).catch(() => false)),
+      ...activeSessions.map((sid) =>
+        this.host
+          .interrupt(sid)
+          .catch(() => false)
+          .then((ok) => {
+            if (!ok) this.expectedInterrupts.delete(sid)
+          }),
+      ),
       this.onStopSpecialists?.(ledger.root).catch(() => {}),
     ])
     this.hub.notifyChanged(ledger.root)
@@ -372,6 +390,7 @@ export class ResearchEngine {
     const ledger = this.hub.openLedger(root)
     ledger.setSessionExec(sessionId, execId)
     this.wroteInTurn.delete(sessionId)
+    this.expectedInterrupts.delete(sessionId)
     this.clearFinishing(sessionId)
   }
 
@@ -396,8 +415,8 @@ export class ResearchEngine {
         await this.pumpQueue(root)
         return
       }
-      // If node launched a background shell and is waiting for it, do not count idle or prod.
-      if (task && task.status === "running" && task.shellId) return
+      // If node launched a background shell and the turn ended normally, wait for shell completion without counting idle.
+      if (outcome === "succeeded" && task && task.status === "running" && task.shellId) return
     }
 
     if (project.state !== "running") return
@@ -405,7 +424,11 @@ export class ResearchEngine {
 
     if (outcome === "interrupted") {
       if (expectedStop) return
-      ledger.setSessionPause(sessionId, "user_interrupt")
+      if (sess.role === "node" && sess.taskId) {
+        ledger.pauseTask(sess.taskId, sessionId, "user_interrupt")
+      } else {
+        ledger.setSessionPause(sessionId, "user_interrupt")
+      }
       this.hub.notifyChanged(root)
       await this.host
         .synthetic(sessionId, "【Research 自动推进】你中断了本轮，已暂停该会话。用 /research auto 恢复。", "已暂停", false)
@@ -452,7 +475,11 @@ export class ResearchEngine {
     const nextIdle = wrote ? 0 : sess.idleTurns + 1
     ledger.updateTurnCounters(sessionId, { idleTurns: nextIdle, errorStreak: 0 })
     if (nextIdle >= IDLE_LIMIT) {
-      ledger.setSessionPause(sessionId, "no_progress")
+      if (sess.role === "node" && sess.taskId) {
+        ledger.pauseTask(sess.taskId, sessionId, "no_progress")
+      } else {
+        ledger.setSessionPause(sessionId, "no_progress")
+      }
       this.hub.notifyChanged(root)
       await this.host
         .synthetic(

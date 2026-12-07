@@ -33,30 +33,28 @@ export function controlInstructions(run: RunState | undefined, pause: string | n
   return `Research execution is ${run}${pause ? ` (session reason: ${pause})` : ""}. Read and synthesize existing evidence only; do not start new work. Explicit /research auto is required to resume.`
 }
 
-function roleInstructions(role: Role, windDown: boolean): string {
+function roleInstructions(role: Role): string {
   if (role === "main") {
-    const lines = [
+    return [
       "Role: main research coordinator.",
       "Boundary: you have ONLY read/glob/grep native tools and cannot create or edit workspace files directly. Delegate code/experiment/file-writing work to node sessions via research_propose + research_dispatch, or copy an existing frozen artifact via export_to.",
       "Workflow: propose well-scoped nodes (use depends_on and route_tag for branches/alternatives), dispatch them, call research_wait while nodes run, synthesize evidence, bind key claims via knowledge_refs on research_publish, use grounded_in (evidential basis) vs motivated_by (inspiration) and field checks[] where claims cite frozen JSON metrics, and finish with research_publish + research_conclude.",
       "Use research_wait(ask_user=...) only when goal ambiguity or major cost/scope tradeoffs truly require user input.",
-    ]
-    if (windDown) {
-      lines.push("Budget wind_down active: prioritize synthesizing existing evidence and targeted verification of critical gaps over launching broad new branches.")
-    }
-    return lines.join("\n")
+    ].join("\n")
   }
   if (role === "node") {
-    const lines = [
+    return [
       "Role: node execution session.",
       "Execute experiments and edits strictly inside your assigned workspace directory. Publish reproducible results via research_publish (bind supporting knowledge_refs), record verifiable findings/checks[]/revisions/retractions via research_record (distinguishing grounded_in vs motivated_by), delegate independent read-only or blind review via research_delegate when warranted, and end by calling research_finish with a concise evidence-backed summary.",
-    ]
-    if (windDown) {
-      lines.push("Budget wind_down active: wrap up current verification, publish completed outputs, and call research_finish cleanly.")
-    }
-    return lines.join("\n")
+    ].join("\n")
   }
   return "Role: read-only specialist. Inspect only the materials and tools granted to you and return an evidence-backed report in your final reply."
+}
+
+function windDownInstruction(role: Role): string {
+  return role === "main"
+    ? "Budget wind_down active: prioritize synthesizing existing evidence and targeted verification of critical gaps over launching broad new branches."
+    : "Budget wind_down active: wrap up current verification, publish completed outputs, and call research_finish cleanly."
 }
 
 function clampBlock(title: string, body: string, maxChars: number): string {
@@ -87,7 +85,7 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
       }
     }
     const stableParts = [
-      clampBlock("role_instructions", roleInstructions("specialist", false), 800),
+      clampBlock("role_instructions", roleInstructions("specialist"), 800),
       clampBlock("project", JSON.stringify({ goal: project.goal, node_id: spec.nodeId }), 800),
       clampBlock("specialist_task", spec.prompt, 3000),
     ].filter(Boolean)
@@ -97,11 +95,11 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
   const ctrl = controlInstructions(project.state, sess.pauseReason ?? project.pauseReason)
   const node = sess.nodeId ? ledger.getNode(sess.nodeId) : null
 
+  // Keep the system block strictly invariant across run-state, generation, and budget phase changes to preserve KV-cache hits.
   const stableParts: string[] = [
-    clampBlock("role_instructions", roleInstructions(sess.role, windDown), 1600),
-    ctrl ? clampBlock("control_instructions", ctrl, 600) : "",
-    clampBlock("identity", JSON.stringify({ role: sess.role, session_id: sessionId, node_id: sess.nodeId, generation: project.generation }), 400),
-    clampBlock("project", JSON.stringify({ goal: project.goal, state: project.state, root: ledger.root }), 1200),
+    clampBlock("role_instructions", roleInstructions(sess.role), 1600),
+    clampBlock("identity", JSON.stringify({ role: sess.role, session_id: sessionId, node_id: sess.nodeId }), 400),
+    clampBlock("project", JSON.stringify({ goal: project.goal, root: ledger.root }), 1200),
   ]
   if (node) {
     stableParts.push(
@@ -129,6 +127,10 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
     volatileParts.push(block)
     remaining = Math.max(0, remaining - block.length - 2)
   }
+
+  // Dynamic control & budget wind_down guidance travel in volatile tail so the static system prefix never churns.
+  if (ctrl) pushVolatile("control_instructions", ctrl, 600)
+  if (windDown) pushVolatile("wind_down", windDownInstruction(sess.role), 320)
 
   // Conditionally inject budget_snapshot ONLY when an execution cap is active (v0.2.11 rule).
   if (budgetSnap) {
@@ -194,13 +196,14 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
       "knowledge",
       JSON.stringify(
         activeKnowledge.map((k) => {
+          const failed = k.checks.filter((c) => c.result !== "consistent").length
           const inconsistent = k.checks.filter((c) => c.result === "inconsistent").length
           return {
             ref: `knowledge/${k.id}@${k.rev}`,
             kind: k.kind,
             statement: k.statement.slice(0, 180),
             evidence: k.evidenceRefs.slice(0, 3),
-            ...(k.checks.length ? { checks: { total: k.checks.length, inconsistent } } : {}),
+            ...(k.checks.length ? { checks: { total: k.checks.length, inconsistent, not_checkable: failed - inconsistent } } : {}),
           }
         }),
       ),
