@@ -14,7 +14,8 @@ import { NodesTab } from "./Nodes"
 import { OutputsTab } from "./Outputs"
 import { OverviewTab } from "./Overview"
 import {
-  flattenNodeItems,
+  buildNodeDagView,
+  displayRowForItem,
   flattenOutputItems,
   loadMoreReader,
   loadReaderDocument,
@@ -56,7 +57,8 @@ export function ResearchBoard(props: {
   let readerBox: ScrollBoxRenderable | undefined
   let readerSeq = 0
 
-  const nodeItems = createMemo(() => flattenNodeItems(nodesView()))
+  const nodeDag = createMemo(() => buildNodeDagView(nodesView()))
+  const nodeItems = createMemo(() => nodeDag().items)
   const outputItems = createMemo(() => flattenOutputItems(outputsView(), outSubtab()))
   const listWidth = () => Math.max(28, Math.floor((dimensions().width - 6) * 0.45))
 
@@ -140,7 +142,8 @@ export function ResearchBoard(props: {
     if (!len) return
     const next = Math.max(0, Math.min(len - 1, selected() + delta))
     setSelected(next)
-    listBox?.scrollTo(Math.max(0, next - 4))
+    const visualRow = tab() === "nodes" ? displayRowForItem(nodeDag().rows, next) : next
+    listBox?.scrollTo(Math.max(0, visualRow - 4))
   }
 
   function activate() {
@@ -279,7 +282,7 @@ export function ResearchBoard(props: {
             <Match when={tab() === "nodes"}>
               <NodesTab
                 context={props.context}
-                items={nodeItems()}
+                dag={nodeDag()}
                 selected={selected()}
                 listWidth={listWidth()}
                 markdown={markdown}

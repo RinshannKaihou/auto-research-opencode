@@ -68,7 +68,7 @@
 
 | 命令 | 作用 |
 |---|---|
-| `/research` | 打开 3 视图只读看板：`1 概览` · `2 节点`（Enter 跳会话）· `3 产物`（Tab 切材料/知识，Enter 全屏 Markdown 阅读） |
+| `/research` | 打开 3 视图只读看板：`1 概览` · `2 节点`（git-graph 多泳道 DAG + 专家子项，Enter 跳会话）· `3 产物`（Tab 切材料/知识，Enter 全屏 Markdown 阅读） |
 | `/research auto <目标>` | 建立并启动自主研究 |
 | `/research auto --pause <目标>` | 仅建项暂不启动（适合先配预算） |
 | `/research auto [补充指令]` | 恢复暂停的研究，或开启新代重开已停止/结项项目 |

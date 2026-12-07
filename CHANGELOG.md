@@ -9,7 +9,7 @@
 - **10 个正交研究工具与保留的核心保障**（由旧版 27 个工具收口：22 个静态定义 + 5 个 `narrow()` 窄写工具）：
   - 保留主协调只读边界与 12/20/4 循环守卫、节点隔离工作区与后台 `shell` 等待、只读/盲评专家（盲评剥离 `ref`/`path`/`sha256`）与 5min stall / 60min cap 补问安全不变量、4 维预算（`turns`/`nodes`/`seconds`/`cost`，显式限额校验）与条件 `budget_snapshot`、单轨 `tail` 上下文（静态 `system` 不含易变状态以保持 KV 缓存）与 `ephemeral` 缓存断点、`export_to` 原子导出与 SHA-256 校验。
   - 保留可验证主张闭环：JSON 字段检查 `checks[]`（RFC 6901 + `eq`/`approx`/`lt`/`le`/`gt`/`ge`，`inconsistent` 与 `not_checkable` 均拦截 `answered` 结项，且禁止非撤回修订用空 `checks: []` 或单删失败项洗白）、发布物 `knowledge_refs` 绑定、依据（`grounded_in`/`depends_on`）与动因（`motivated_by`）区分及结构化审阅关系元数据、以及知识 `retract`/`correct`/`narrow` 跨历史版本反向 BFS 影响传播（禁止声明 `affected_scope_mode="none"`；非撤回修订均前滚有效依据边；解除 `challenged` 要求非空有效 `evidence_refs` 并保留 `impacted_by` 审计痕迹）。
-  - TUI 看板精简为 3 视图只读看板（`1 概览 / 2 节点 / 3 产物` + 全屏 Markdown 阅读器，支持整份发布自动展开、多文件 `Tab` 切换与超 256 KB 报告 `n` 键续读）。
+  - TUI 看板精简为 3 视图只读看板（`1 概览 / 2 节点` 含 git-graph 多泳道 DAG 轨道与上下游链接 + `/ 3 产物` + 全屏 Markdown 阅读器，支持整份发布自动展开、多文件 `Tab` 切换与超 256 KB 报告 `n` 键续读）。
 - **语义变更与有意移除项（Breaking）**：
   - `research_propose`（含 `action="close"`）收归 `main` 专属；立项必填项简化为 `question`。
   - `research_finish.state` 改为 `done | blocked | failed`；`research_wait` 新增 `ask_user`/`options` 承接向用户提问；`research_conclude` 收口为单一必填契约（移除 `draft_id`）。

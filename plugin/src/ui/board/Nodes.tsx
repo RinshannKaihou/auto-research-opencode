@@ -1,33 +1,50 @@
 /**
- * Board Tab 2: Nodes & Sessions — indented node + specialist list on the left,
- * selected details (question, checkpoint, publications, session jump) on the right.
+ * Board Tab 2: Nodes & Sessions — git-graph multi-lane DAG rail + nested specialists on the left,
+ * selected details (upstream/downstream DAG links, checkpoint, publications, session jump) on the right.
  */
 import type { Context } from "@opencode/plugin/tui/context"
 import { TextAttributes, type ScrollBoxRenderable, type SyntaxStyle } from "@opentui/core"
-import { For, Show } from "solid-js"
+import { For, Show, createMemo } from "solid-js"
 import { Markdown, Row, Section, boardColors, shortClock, statusGlyph, truncate } from "../theme"
-import type { NodeListItem } from "./model"
+import type { NodeDagView } from "./model"
 
 export function NodesTab(props: {
   context: Context
-  items: NodeListItem[]
+  dag: NodeDagView
   selected: number
   listWidth: number
   markdown: SyntaxStyle
   setListRef: (el: ScrollBoxRenderable) => void
 }) {
   const c = boardColors(props.context)
-  const current = () => props.items[props.selected]
+  const current = () => props.dag.items[props.selected]
+  const related = createMemo(() => {
+    const cur = current()
+    if (!cur || cur.kind !== "node") return { up: new Set<string>(), down: new Set<string>() }
+    return {
+      up: new Set(cur.upstream.map((u) => u.id)),
+      down: new Set(cur.downstream.map((d) => d.id)),
+    }
+  })
 
   return (
     <box flexDirection="row" flexGrow={1} gap={2}>
       <scrollbox ref={props.setListRef} width={props.listWidth} scrollX={false} scrollbarOptions={{ visible: false }}>
-        <Show when={props.items.length > 0} fallback={<text fg={c.muted}>暂无研究节点或会话。</text>}>
-          <For each={props.items}>
-            {(item, idx) => {
+        <Show when={props.dag.rows.length > 0} fallback={<text fg={c.muted}>暂无研究节点或会话。</text>}>
+          <For each={props.dag.rows}>
+            {(row) => {
+              if (row.kind === "link") {
+                return (
+                  <text wrapMode="none">
+                    <span style={{ fg: c.rail }}>{` ${row.rail}`}</span>
+                  </text>
+                )
+              }
+              const idx = row.itemIndex
+              const item = props.dag.items[idx]!
               if (item.kind === "main") {
                 return (
-                  <Row context={props.context} id={`node-row-${idx()}`} selected={idx() === props.selected}>
+                  <Row context={props.context} id={`node-row-${idx}`} selected={idx === props.selected}>
                     <span style={{ fg: c.info }}>{"◆ "}</span>
                     <span style={{ fg: c.base, attributes: TextAttributes.BOLD }}>主协调会话</span>
                   </Row>
@@ -35,23 +52,30 @@ export function NodesTab(props: {
               }
               if (item.kind === "node") {
                 const g = statusGlyph(item.node.status)
-                const dep = item.node.dependsOn.length ? ` ←${item.node.dependsOn.join(",")}` : ""
                 const tag = item.node.routeTag ? ` [${item.node.routeTag}]` : ""
+                const mark = related().up.has(item.node.id) ? " ↑" : related().down.has(item.node.id) ? " ↓" : ""
+                const titleAvail = Math.max(10, props.listWidth - props.dag.railWidth - item.node.id.length - tag.length - mark.length - 5)
                 return (
-                  <Row context={props.context} id={`node-row-${idx()}`} selected={idx() === props.selected}>
-                    <span style={{ fg: c[g.tone] }}>{`${g.glyph} `}</span>
+                  <Row context={props.context} id={`node-row-${idx}`} selected={idx === props.selected}>
+                    <span style={{ fg: c.rail }}>{item.rail.slice(0, item.column)}</span>
+                    <span style={{ fg: c[g.tone] }}>{g.glyph}</span>
+                    <span style={{ fg: c.rail }}>{`${item.rail.slice(item.column + 1)} `}</span>
                     <span style={{ fg: c.base, attributes: TextAttributes.BOLD }}>{item.node.id}</span>
-                    <span style={{ fg: c.muted }}>{`${tag}${dep} ${truncate(item.node.question, Math.max(12, props.listWidth - 18))}`}</span>
+                    <span style={{ fg: c.muted }}>{`${tag} ${truncate(item.node.question, titleAvail)}`}</span>
+                    <Show when={mark}>
+                      <span style={{ fg: c.link }}>{mark}</span>
+                    </Show>
                   </Row>
                 )
               }
               const g = statusGlyph(item.spec.status)
               const modeTag = item.spec.mode === "blind" ? "盲评" : "专家"
+              const labelAvail = Math.max(8, props.listWidth - props.dag.railWidth - 11)
               return (
-                <Row context={props.context} id={`node-row-${idx()}`} selected={idx() === props.selected}>
-                  <span style={{ fg: c.rail }}>{"  └ "}</span>
+                <Row context={props.context} id={`node-row-${idx}`} selected={idx === props.selected}>
+                  <span style={{ fg: c.rail }}>{`${item.rail} └ `}</span>
                   <span style={{ fg: c[g.tone] }}>{`${g.glyph} `}</span>
-                  <span style={{ fg: c.muted }}>{`${modeTag}·${truncate(item.spec.label, Math.max(10, props.listWidth - 16))}`}</span>
+                  <span style={{ fg: c.muted }}>{`${modeTag}·${truncate(item.spec.label, labelAvail)}`}</span>
                 </Row>
               )
             }}
@@ -75,9 +99,6 @@ export function NodesTab(props: {
                 <box flexDirection="column">
                   <Section context={props.context} title={`${item.node.id}（${item.node.status}）`}>
                     <text fg={c.base}>{item.node.question}</text>
-                    <Show when={item.node.dependsOn.length > 0}>
-                      <text fg={c.muted}>{`前置依赖：${item.node.dependsOn.join("、")}`}</text>
-                    </Show>
                     <Show when={item.node.routeTag}>
                       <text fg={c.muted}>{`分支标签：${item.node.routeTag}`}</text>
                     </Show>
@@ -95,6 +116,39 @@ export function NodesTab(props: {
                       <text fg={c.link}>按 Enter 打开该节点执行会话</text>
                     </Show>
                   </Section>
+                  <Show when={item.upstream.length > 0}>
+                    <Section context={props.context} title="上游依赖" count={item.upstream.length}>
+                      <For each={item.upstream}>
+                        {(u) => {
+                          const ug = statusGlyph(u.status)
+                          const viaLabel = u.via === "parent" ? " [父节点]" : ""
+                          return (
+                            <text wrapMode="none">
+                              <span style={{ fg: c[ug.tone] }}>{`${ug.glyph} `}</span>
+                              <span style={{ fg: c.link }}>{u.id}</span>
+                              <span style={{ fg: c.muted }}>{`${viaLabel} ${truncate(u.question, 60)}`}</span>
+                            </text>
+                          )
+                        }}
+                      </For>
+                    </Section>
+                  </Show>
+                  <Show when={item.downstream.length > 0}>
+                    <Section context={props.context} title="下游衍生" count={item.downstream.length}>
+                      <For each={item.downstream}>
+                        {(d) => {
+                          const dg = statusGlyph(d.status)
+                          return (
+                            <text wrapMode="none">
+                              <span style={{ fg: c[dg.tone] }}>{`${dg.glyph} `}</span>
+                              <span style={{ fg: c.link }}>{d.id}</span>
+                              <span style={{ fg: c.muted }}>{` ${truncate(d.question, 60)}`}</span>
+                            </text>
+                          )
+                        }}
+                      </For>
+                    </Section>
+                  </Show>
                   <Show when={item.node.summary}>
                     <Section context={props.context} title="节点摘要">
                       <Markdown style={props.markdown} content={item.node.summary!} />
@@ -116,7 +170,7 @@ export function NodesTab(props: {
             return (
               <box flexDirection="column">
                 <Section context={props.context} title={`${item.spec.id} · ${item.spec.label}（${item.spec.status}）`}>
-                  <text fg={c.muted}>{`模式：${item.spec.mode} · 退出已核实：${item.spec.exitVerified ? "是" : "否"}`}</text>
+                  <text fg={c.muted}>{`所属节点：${item.ownerNodeId} · 模式：${item.spec.mode} · 退出已核实：${item.spec.exitVerified ? "是" : "否"}`}</text>
                   <Show when={item.spec.error}>
                     <text fg={c.warning}>{`说明：${item.spec.error}`}</text>
                   </Show>

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ResearchLedger } from "../src/core/ledger"
 import { queryLedger } from "../src/core/query"
-import { flattenNodeItems, flattenOutputItems, loadMoreReader, loadReaderDocument } from "../src/ui/board/model"
+import { buildNodeDagView, displayRowForItem, flattenNodeItems, flattenOutputItems, loadMoreReader, loadReaderDocument } from "../src/ui/board/model"
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -96,6 +96,91 @@ describe("board views & OpenTUI host safety", () => {
     expect(items.map((i) => `${i.kind}:${i.id}`)).toEqual(["main:main", "node:X-001", "specialist:S-001"])
     expect(items[1]!.sessionId).toBe("ses_n1")
     expect(items[2]!.sessionId).toBe("ses_s1")
+  })
+
+  test("buildNodeDagView orders diamond DAG topologically, renders branch/merge rails, preserves specialist lanes, and computes upstream/downstream links", () => {
+    const mkNode = (id: string, opts: { parentId?: string | null; dependsOn?: string[]; routeTag?: string | null; specs?: string[] } = {}) => ({
+      id,
+      generation: 1,
+      question: `Question for ${id}`,
+      parentId: opts.parentId ?? null,
+      dependsOn: opts.dependsOn ?? [],
+      routeTag: opts.routeTag ?? null,
+      status: "done" as const,
+      workspacePath: `/tmp/${id}`,
+      checkpoint: null,
+      checkpointVer: 0,
+      summary: null,
+      createdAt: "2026-12-07T00:00:00Z",
+      updatedAt: "2026-12-07T00:00:00Z",
+      latestTask: null,
+      publications: [],
+      specialists: (opts.specs ?? []).map((sid) => ({
+        id: sid,
+        parentTaskId: null,
+        parentSessionId: "ses_n",
+        nodeId: id,
+        sessionId: `ses_${sid}`,
+        label: sid,
+        prompt: "p",
+        mode: "research" as const,
+        assignedRefs: [],
+        tools: ["read"],
+        status: "completed" as const,
+        exitVerified: true,
+        error: null,
+        reportSha256: null,
+        reportPreview: null,
+        createdAt: "2026-12-07T00:00:00Z",
+        endedAt: null,
+      })),
+    })
+
+    // Intentionally pass X-004 BEFORE its dependencies to verify topological sort; include transitive shortcut X-001 -> X-004.
+    const dag = buildNodeDagView({
+      mainSessionId: "ses_main",
+      nodes: [
+        mkNode("X-004", { dependsOn: ["X-001", "X-002", "X-003"] }),
+        mkNode("X-001", { specs: ["S-001"] }),
+        mkNode("X-002", { dependsOn: ["X-001"], routeTag: "A" }),
+        mkNode("X-003", { parentId: "X-001", routeTag: "B" }),
+      ],
+    })
+
+    // Selectable items are topologically ordered: main -> X-001 -> S-001 -> X-002 -> X-003 -> X-004.
+    expect(dag.items.map((i) => `${i.kind}:${i.id}`)).toEqual([
+      "main:main",
+      "node:X-001",
+      "specialist:S-001",
+      "node:X-002",
+      "node:X-003",
+      "node:X-004",
+    ])
+    // Link rows capture the branch split (`╮`) after X-001/S-001 and merge join (`╯`) before X-004.
+    const links = dag.rows.filter((r) => r.kind === "link").map((r) => r.rail.trimEnd())
+    expect(links).toEqual(["├─╮", "├─╯"])
+    expect(dag.railWidth).toBe(3)
+
+    // Specialist S-001 continues X-001's active lane (`│`).
+    const s1 = dag.items[2]!
+    expect(s1.kind).toBe("specialist")
+    if (s1.kind === "specialist") expect(s1.rail.trimEnd()).toBe("│")
+
+    // Transitive reduction keeps rail compact while upstream/downstream retain all explicit links.
+    const n1 = dag.items[1]!
+    const n4 = dag.items[5]!
+    if (n1.kind === "node") expect(n1.downstream.map((d) => d.id)).toEqual(["X-004", "X-002", "X-003"])
+    if (n4.kind === "node") expect(n4.upstream.map((u) => u.id)).toEqual(["X-001", "X-002", "X-003"])
+
+    // displayRowForItem accounts for decorative link rows above X-004 (item index 5 => display row index 7).
+    expect(displayRowForItem(dag.rows, 5)).toBe(7)
+
+    // Cycle fallback never drops nodes.
+    const cyclic = buildNodeDagView({
+      mainSessionId: null,
+      nodes: [mkNode("X-010", { dependsOn: ["X-011"] }), mkNode("X-011", { dependsOn: ["X-010"] })],
+    })
+    expect(cyclic.items.map((i) => i.id)).toEqual(["X-010", "X-011"])
   })
 
   test("flattenOutputItems switches cleanly between publication items and knowledge", () => {
