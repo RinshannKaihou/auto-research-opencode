@@ -1,0 +1,286 @@
+/**
+ * Ten orthogonal research tools, JSON-Schema parameter validation, and role-based tool filtering.
+ * Replaces the legacy 24-tool surface while preserving full coordinator/node/specialist capability.
+ */
+import type { Role } from "../core/types"
+
+export type Spec = {
+  type?: "string" | "number" | "boolean" | "array" | "object"
+  required?: boolean
+  enum?: readonly unknown[]
+  description?: string
+  items?: Spec
+  properties?: Record<string, Spec>
+  additionalProperties?: boolean
+}
+
+export interface ToolDef {
+  name: string
+  description: string
+  roles: readonly Role[]
+  writes: boolean
+  parameters: Record<string, Spec>
+}
+
+export const COORDINATOR_NATIVE_READS = new Set(["read", "glob", "grep"])
+const BLOCKED_IN_RESEARCH = new Set(["subagent", "question"])
+
+export function jsonSchema(spec: Spec): Record<string, unknown> {
+  const { required: _req, properties, items, ...rest } = spec
+  const out: Record<string, unknown> = { ...rest }
+  if (spec.type === "object") {
+    out.properties = Object.fromEntries(
+      Object.entries(properties ?? {}).map(([k, v]) => [k, jsonSchema(v)]),
+    )
+    const req = Object.entries(properties ?? {})
+      .filter(([, v]) => v.required)
+      .map(([k]) => k)
+    if (req.length) out.required = req
+  }
+  if (spec.type === "array" && items) out.items = jsonSchema(items)
+  return out
+}
+
+export function parameters(specs: Record<string, Spec>): Record<string, unknown> {
+  return jsonSchema({ type: "object", additionalProperties: false, properties: specs })
+}
+
+function validateValue(value: unknown, spec: Spec, path: string): void {
+  if (value === undefined) {
+    if (spec.required) throw new Error(`${path} is required`)
+    return
+  }
+  if (spec.type === "string" && typeof value !== "string") throw new Error(`${path} must be text`)
+  if (spec.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new Error(`${path} must be a finite number`)
+  }
+  if (spec.type === "boolean" && typeof value !== "boolean") throw new Error(`${path} must be boolean`)
+  if (spec.type === "array") {
+    if (!Array.isArray(value)) throw new Error(`${path} must be an array`)
+    value.forEach((item, i) => validateValue(item, spec.items ?? {}, `${path}[${i}]`))
+  }
+  if (spec.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${path} must be an object`)
+    for (const [k, child] of Object.entries(spec.properties ?? {})) {
+      validateValue((value as Record<string, unknown>)[k], child, `${path}.${k}`)
+    }
+  }
+  if (spec.enum && !spec.enum.includes(value)) throw new Error(`${path} must be one of ${spec.enum.join(", ")}`)
+}
+
+export function validateArgs(args: unknown, specs: Record<string, Spec>): Record<string, any> {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("tool arguments must be an object")
+  }
+  for (const [name, spec] of Object.entries(specs)) {
+    validateValue((args as Record<string, unknown>)[name], spec, name)
+  }
+  return args as Record<string, any>
+}
+
+const SPECIALIST_TASK_SPEC: Spec = {
+  type: "object",
+  properties: {
+    label: { type: "string", required: true, description: "Short label for this specialist review" },
+    question: { type: "string", required: true, description: "Focused question for the specialist" },
+    purpose: { type: "string", description: "Purpose (e.g. verify, critique, audit)" },
+    inputs: { type: "array", items: { type: "string" }, description: "Frozen refs (pub/P-…#item or spec/S-…)" },
+    context_mode: { type: "string", enum: ["research", "blind"], description: "research (default) or blind" },
+    tool_scope: { type: "array", items: { type: "string" }, description: "Optional narrower read-only tool allowlist" },
+    deliverable: { type: "string" },
+    completion_criteria: { type: "string" },
+    report_requirements: { type: "string" },
+  },
+}
+
+export const TOOLS: readonly ToolDef[] = [
+  {
+    name: "research_propose",
+    description:
+      "Propose a new research node (with optional parent_id, depends_on, route_tag for parallel branches) or close an inactive node (action='close').",
+    roles: ["main"],
+    writes: true,
+    parameters: {
+      action: { type: "string", enum: ["propose", "close"], description: "Default: propose" },
+      question: { type: "string", description: "Research question for the new node (required when proposing)" },
+      parent_id: { type: "string", description: "Optional parent node ID (e.g. X-001)" },
+      depends_on: { type: "array", items: { type: "string" }, description: "Upstream node IDs that must complete first" },
+      route_tag: { type: "string", description: "Optional route/branch tag for multi-route comparison" },
+      node_id: { type: "string", description: "Target node ID when action='close'" },
+      reason: { type: "string", description: "Reason when closing a node" },
+    },
+  },
+  {
+    name: "research_dispatch",
+    description: "Enqueue a proposed research node for execution in its own isolated session and workspace.",
+    roles: ["main"],
+    writes: true,
+    parameters: {
+      node_id: { type: "string", required: true, description: "Node ID to dispatch (e.g. X-001)" },
+    },
+  },
+  {
+    name: "research_wait",
+    description:
+      "Pause the coordinator until dispatched nodes finish, OR pass ask_user to pause and request a human decision on goal ambiguity or major tradeoffs.",
+    roles: ["main"],
+    writes: true,
+    parameters: {
+      task_ids: { type: "array", items: { type: "string" }, description: "Optional task IDs to wait for" },
+      ask_user: { type: "string", description: "Question to ask the user (pauses main session as awaiting_user)" },
+      options: { type: "array", items: { type: "string" }, description: "Optional candidate choices when asking user" },
+    },
+  },
+  {
+    name: "research_conclude",
+    description:
+      "Conclude the current research generation with a complete frozen final_ref, outcome, remaining gaps, and explicit review declaration. Optional export_to atomically copies final_ref with SHA-256 verification.",
+    roles: ["main"],
+    writes: true,
+    parameters: {
+      summary: { type: "string", required: true },
+      final_ref: { type: "string", required: true, description: "Frozen ref (pub/P-…#item) from a complete publication" },
+      outcome: { type: "string", required: true, enum: ["answered", "partial", "unresolved"] },
+      gaps: { type: "array", required: true, items: { type: "string" }, description: "Remaining unresolved gaps (required for partial/unresolved)" },
+      review: {
+        type: "object",
+        required: true,
+        properties: {
+          status: { type: "string", required: true, enum: ["unreviewed", "partial", "reviewed"] },
+          refs: { type: "array", required: true, items: { type: "string" } },
+          limitations: { type: "array", required: true, items: { type: "string" } },
+        },
+      },
+      export_to: { type: "string", description: "Optional project-relative export path (e.g. answer.md)" },
+    },
+  },
+  {
+    name: "research_finish",
+    description: "Finish this node's execution turn and hand summary + published materials back to the coordinator.",
+    roles: ["node"],
+    writes: true,
+    parameters: {
+      state: { type: "string", required: true, enum: ["done", "blocked", "failed"] },
+      summary: { type: "string", required: true, description: "Concise evidence-backed summary of results or blocker" },
+    },
+  },
+  {
+    name: "research_delegate",
+    description:
+      "Delegate one read-only/blind specialist (pass label + question) or a parallel batch (pass tasks array). Waits for reports and archives them as spec/S-….",
+    roles: ["node"],
+    writes: true,
+    parameters: {
+      ...SPECIALIST_TASK_SPEC.properties,
+      label: { type: "string", description: "Short label (required for single delegation)" },
+      question: { type: "string", description: "Focused question (required for single delegation)" },
+      tasks: { type: "array", items: SPECIALIST_TASK_SPEC, description: "Batch of 1..fanout specialist tasks" },
+    },
+  },
+  {
+    name: "research_publish",
+    description:
+      "Freeze workspace files or inline text into immutable SHA-256 artifacts (pub/P-…#item). Optional is_deliverable marks the project deliverable; export_to atomically copies the first item.",
+    roles: ["main", "node"],
+    writes: true,
+    parameters: {
+      status: { type: "string", required: true, enum: ["complete", "partial"] },
+      summary: { type: "string", required: true },
+      title: { type: "string" },
+      items: {
+        type: "array",
+        required: true,
+        items: {
+          type: "object",
+          properties: {
+            item_id: { type: "string", required: true },
+            path: { type: "string", description: "Path relative to workspace (or project root)" },
+            content: { type: "string", description: "Inline UTF-8 text content when not publishing an existing file" },
+            mime: { type: "string" },
+          },
+        },
+      },
+      is_deliverable: { type: "boolean" },
+      export_to: { type: "string", description: "Optional project-relative export path" },
+    },
+  },
+  {
+    name: "research_record",
+    description:
+      "Record structured research state: action='knowledge' (new entry), 'revise' (append revision & resolve challenges), 'relate' (supports/challenges/supersedes/depends_on), 'checkpoint' (optimistic versioned state), or 'note'.",
+    roles: ["main", "node"],
+    writes: true,
+    parameters: {
+      action: { type: "string", required: true, enum: ["knowledge", "revise", "relate", "checkpoint", "note"] },
+      kind: { type: "string", enum: ["observation", "claim", "lesson", "hypothesis", "decision", "open_question"] },
+      statement: { type: "string" },
+      conditions: { type: "string" },
+      evidence_refs: { type: "array", items: { type: "string" } },
+      ref: { type: "string", description: "Target knowledge/K-xxx@rev for action='revise'" },
+      status: { type: "string", enum: ["active", "challenged", "superseded"] },
+      reason: { type: "string" },
+      source_ref: { type: "string" },
+      target_ref: { type: "string" },
+      label: { type: "string", enum: ["supports", "challenges", "supersedes", "depends_on"] },
+      note: { type: "string" },
+      state: { type: "string", description: "Checkpoint state text for action='checkpoint'" },
+      expected_version: { type: "number", description: "Optional optimistic lock version for checkpoint" },
+      text: { type: "string", description: "Freeform text for action='note'" },
+    },
+  },
+  {
+    name: "research_query",
+    description:
+      "Read frozen publications/specialist reports by `ref` (UTF-8 byte paginated with offset/limit) or browse ledger collections (`summary`, `nodes`, `tasks`, `publications`, `knowledge`, `specialists`, `relations`, `events`).",
+    roles: ["main", "node", "specialist"],
+    writes: false,
+    parameters: {
+      ref: { type: "string", description: "Specific ref: pub/P-001#report, knowledge/K-001@1, or spec/S-001" },
+      collection: {
+        type: "string",
+        enum: ["summary", "nodes", "tasks", "publications", "knowledge", "specialists", "relations", "events"],
+      },
+      node_id: { type: "string" },
+      kind: { type: "string" },
+      status: { type: "string" },
+      offset: { type: "number" },
+      limit: { type: "number" },
+    },
+  },
+  {
+    name: "research_read_input",
+    description: "Specialist-only paginated reader for assigned materials (`input-1`, `input-2`, ...).",
+    roles: ["specialist"],
+    writes: false,
+    parameters: {
+      input: { type: "string", required: true, description: "Assigned input slot such as input-1" },
+      offset: { type: "number" },
+      limit: { type: "number" },
+    },
+  },
+]
+
+export const TOOL_MAP = new Map<string, ToolDef>(TOOLS.map((t) => [t.name, t]))
+export const TOOL_NAMES = new Set<string>(TOOLS.map((t) => t.name))
+
+/** Decide whether `toolName` stays visible/callable in a request for the given session role. */
+export function keepsTool(
+  toolName: string,
+  associated: boolean,
+  role: Role | undefined,
+  specialistTools: readonly string[] = [],
+): boolean {
+  const def = TOOL_MAP.get(toolName)
+  if (!associated) return !def
+  if (role === "specialist") return specialistTools.includes(toolName)
+  if (role === "main") {
+    if (def) return def.roles.includes("main")
+    return COORDINATOR_NATIVE_READS.has(toolName)
+  }
+  if (role === "node") {
+    if (def) return def.roles.includes("node")
+    return !BLOCKED_IN_RESEARCH.has(toolName)
+  }
+  // Unrecognized role fails closed to read-only.
+  return COORDINATOR_NATIVE_READS.has(toolName) || toolName === "research_query"
+}

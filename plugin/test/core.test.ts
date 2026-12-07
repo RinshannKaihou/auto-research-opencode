@@ -1,0 +1,331 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { exportObject, readObjectSlice, resolveInside, storeBytes } from "../src/core/artifacts"
+import { computeBudgetSnapshot } from "../src/core/budget"
+import { ResearchLedger } from "../src/core/ledger"
+import { SessionRegistry, findProjectRoot } from "../src/core/registry"
+import { buildBoardNodes, buildBoardOutputs, buildBoardOverview, queryLedger, readSpecialistInput } from "../src/core/query"
+
+const tempDirs: string[] = []
+function makeRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), "ari-v1-core-"))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+describe("core ledger, artifacts, budget & query", () => {
+  test("initializes project, registry, node lifecycle, dependencies, and cold restart", () => {
+    const root = makeRoot()
+    const reg = new SessionRegistry(join(root, "registry.sqlite3"))
+    const ledger = new ResearchLedger(root)
+    try {
+      const proj = ledger.initProject("Verify A vs B latency", "ses_main", root, { providerID: "p", id: "m" })
+      reg.register("ses_main", root, "main")
+      expect(proj.state).toBe("idle")
+      expect(findProjectRoot(root)).toBe(ledger.root)
+      expect(reg.get("ses_main")?.role).toBe("main")
+
+      const started = ledger.startOrResume("ses_main")
+      expect(started.mode).toBe("started")
+      expect(started.project.state).toBe("running")
+
+      const n1 = ledger.proposeNode("ses_main", { question: "Measure baseline A", routeTag: "route-a" })
+      const n2 = ledger.proposeNode("ses_main", { question: "Compare B against A", dependsOn: [n1.id] })
+      expect(() => ledger.dispatchNode("ses_main", n2.id)).toThrow(/前置依赖/)
+
+      const d1 = ledger.dispatchNode("ses_main", n1.id)
+      expect(d1.task.status).toBe("queued")
+      expect(existsSync(d1.node.workspacePath!)).toBe(true)
+
+      const claimed = ledger.claimQueuedTasks(1)
+      expect(claimed.map((t) => t.id)).toEqual([d1.task.id])
+      ledger.bindTaskSession(d1.task.id, "ses_node_1", root)
+
+      // Cold restart safely pauses running project and tasks without deleting state.
+      const cold = ledger.recoverColdRestart()
+      expect(cold.pausedProject).toBe(true)
+      expect(cold.pausedTasks).toEqual([d1.task.id])
+      expect(ledger.getProject()?.state).toBe("paused")
+
+      // Resume restores project and task without resetting budget generation.
+      const resumed = ledger.startOrResume("ses_main")
+      expect(resumed.mode).toBe("resumed")
+      expect(ledger.getTask(d1.task.id)?.status).toBe("running")
+
+      const finished = ledger.finishTask("ses_node_1", { state: "done", summary: "Baseline measured: 12ms" })
+      expect(finished.node.status).toBe("done")
+
+      // Dependent node can now dispatch.
+      const d2 = ledger.dispatchNode("ses_main", n2.id)
+      expect(d2.task.status).toBe("queued")
+    } finally {
+      ledger.close()
+      reg.close()
+    }
+  })
+
+  test("freezes publications, verifies export_to, prevents path traversal, and slices UTF-8 safely", () => {
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Artifact test", "ses_main", root)
+      ledger.startOrResume("ses_main")
+      const node = ledger.proposeNode("ses_main", { question: "Write report" })
+      const { task, node: dispatched } = ledger.dispatchNode("ses_main", node.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(task.id, "ses_n1", root)
+
+      const reportFile = join(dispatched.workspacePath!, "report.md")
+      const content = "# 结论\n" + "中文测试内容🎉".repeat(80)
+      writeFileSync(reportFile, content, "utf8")
+
+      // Traversal outside workspace must be blocked.
+      expect(() => resolveInside(dispatched.workspacePath!, "../../etc/passwd")).toThrow(/escapes/)
+
+      const pub = ledger.publish("ses_n1", {
+        status: "complete",
+        summary: "Draft ready",
+        title: "Report",
+        items: [{ itemId: "report", path: "report.md" }],
+        isDeliverable: true,
+        exportTo: "deliverables/final.md",
+      })
+      expect(pub.ref).toBe("pub/P-001#report")
+      expect(pub.exported?.targetPath).toBe("deliverables/final.md")
+      expect(readFileSync(join(root, "deliverables/final.md"), "utf8")).toBe(content)
+      expect(ledger.getProject()?.deliverableRef).toBe("pub/P-001#report")
+
+      // Cannot export inside .research/.
+      expect(() => exportObject(root, pub.ref, pub.publication.items[0]!.sha256, ".research/hack.md")).toThrow(/Cannot export inside/)
+
+      // UTF-8 safe slicing reconstructs exact string with no broken multibyte chars.
+      const sha = pub.publication.items[0]!.sha256
+      let offset: number | null = 0
+      let rebuilt = ""
+      while (offset !== null) {
+        const s = readObjectSlice(root, sha, offset, 300)
+        rebuilt += s.text
+        offset = s.nextOffset
+      }
+      expect(rebuilt).toBe(content)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("enforces challenge closure on conclude and blind specialist input isolation", () => {
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Epistemic test", "ses_main", root)
+      ledger.startOrResume("ses_main")
+      const n1 = ledger.proposeNode("ses_main", { question: "Run experiment" })
+      const { task } = ledger.dispatchNode("ses_main", n1.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(task.id, "ses_n1", root)
+
+      const pub = ledger.publish("ses_n1", {
+        status: "complete",
+        summary: "Main report",
+        items: [{ itemId: "report", content: "Finding: X improves Y by 20%" }],
+        isDeliverable: true,
+      })
+      const k1 = ledger.recordKnowledge("ses_n1", {
+        kind: "claim",
+        statement: "X improves Y by 20%",
+        evidenceRefs: [pub.ref],
+      })
+      // Challenge marks K-001 as challenged.
+      ledger.addRelation("ses_n1", {
+        sourceRef: pub.ref,
+        targetRef: `knowledge/${k1.id}@1`,
+        label: "challenges",
+        note: "Counterexample at 64k context",
+      })
+      expect(ledger.getKnowledge(k1.id)?.status).toBe("challenged")
+
+      // Blind specialist reads input-1 without learning source ref.
+      const spec = ledger.createSpecialist("ses_n1", {
+        label: "blind-check",
+        prompt: "Check report",
+        mode: "blind",
+        inputs: [pub.ref],
+        tools: ["research_read_input"],
+        fanoutLimit: 2,
+      })
+      ledger.bindSpecialistSession(spec.id, "ses_spec_1", root)
+      const readRes = readSpecialistInput(ledger, "ses_spec_1", "input-1")
+      expect(readRes.text).toContain("Finding: X improves Y")
+      expect("ref" in readRes).toBe(false)
+      expect("path" in readRes).toBe(false)
+
+      ledger.finishSpecialist(spec.id, { status: "completed", exitVerified: true, reportText: "Verified counterexample." })
+      ledger.finishTask("ses_n1", { state: "done", summary: "Experiment done" })
+
+      // Conclude as answered must fail while challenge is unresolved.
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Done",
+          finalRef: pub.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "reviewed", refs: [`spec/${spec.id}`], limitations: [] },
+        }),
+      ).toThrow(/未处置的异议/)
+
+      // Revising the knowledge clears challenged status, allowing answered conclusion.
+      const k1v2 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${k1.id}@1`,
+        statement: "X improves Y by 20% up to 32k context",
+        reason: "Scoped by counterexample",
+      })
+      expect(k1v2.rev).toBe(2)
+      expect(k1v2.status).toBe("active")
+
+      const concluded = ledger.conclude("ses_main", {
+        summary: "Scoped conclusion",
+        finalRef: pub.ref,
+        outcome: "answered",
+        gaps: [],
+        review: { status: "reviewed", refs: [`spec/${spec.id}`], limitations: [] },
+        exportTo: "answer.md",
+      })
+      expect(concluded.conclusion.outcome).toBe("answered")
+      expect(concluded.exported?.targetPath).toBe("answer.md")
+      expect(ledger.getProject()?.state).toBe("concluded")
+
+      // Query & board projections reflect state.
+      const overview = buildBoardOverview(ledger)
+      expect(overview.conclusion?.outcome).toBe("answered")
+      expect(buildBoardNodes(ledger).nodes.length).toBe(1)
+      expect(buildBoardOutputs(ledger).publications.length).toBe(1)
+      const specRead = queryLedger(ledger, { ref: `spec/${spec.id}` })
+      expect(specRead.text).toContain("Verified counterexample.")
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("gates budget_snapshot on active execution limits (v0.2.11 rule) and supports askUser auto-resume", () => {
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Budget test", "ses_main", root)
+      ledger.startOrResume("ses_main")
+
+      // No execution limits => budget_snapshot must be null even if maxNodes is set.
+      ledger.setBudget("ses_main", { maxNodes: 10 }, "node cap only")
+      expect(computeBudgetSnapshot(ledger.getBudget())).toBeNull()
+
+      // Active turns limit => snapshot appears and flips to wind_down at 80%.
+      ledger.setBudget("ses_main", { maxTurns: 5 }, "turn cap")
+      for (let i = 0; i < 4; i++) expect(ledger.reserveTurn().allowed).toBe(true)
+      const snap = computeBudgetSnapshot(ledger.getBudget())
+      expect(snap?.phase).toBe("wind_down")
+      expect(snap?.remainingPct.turns).toBe(20)
+      expect(ledger.reserveTurn().allowed).toBe(true)
+      expect(ledger.reserveTurn().allowed).toBe(false)
+
+      // Ask user pauses main as awaiting_user; normal reply auto-resumes when running.
+      const asked = ledger.askUser("ses_main", "Choose dataset A or B?", ["A", "B"])
+      expect(asked.waitingForUser).toBe(true)
+      expect(ledger.getSession("ses_main")?.pauseReason).toBe("awaiting_user")
+      expect(ledger.recordUserGuidance("ses_main", "Use dataset B").autoResumed).toBe(true)
+      expect(ledger.getSession("ses_main")?.pauseReason).toBeNull()
+
+      // Explicit pause must NOT auto-resume on normal user message.
+      ledger.pauseProject("user_pause", "ses_main")
+      expect(ledger.recordUserGuidance("ses_main", "Just a comment").autoResumed).toBe(false)
+      expect(ledger.getProject()?.state).toBe("paused")
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("maxNodes=1 allows executing the first node; seconds set while paused takes effect on resume", () => {
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Budget edge cases", "ses_main", root)
+      ledger.setBudget("ses_main", { maxNodes: 1 }, "single node cap")
+      ledger.startOrResume("ses_main")
+
+      // Proposing 1st node succeeds, 2nd fails; 1st node can STILL reserve turns and run!
+      const n1 = ledger.proposeNode("ses_main", { question: "Only node" })
+      expect(() => ledger.proposeNode("ses_main", { question: "Second node" })).toThrow(/总节点数已达上限/)
+      expect(ledger.reserveTurn().allowed).toBe(true)
+      expect(ledger.dispatchNode("ses_main", n1.id).task.status).toBe("queued")
+
+      // Setting seconds while paused must establish deadlineAt upon resume.
+      ledger.pauseProject("user_pause", "ses_main")
+      ledger.setBudget("ses_main", { maxSeconds: 30 }, "wall cap while paused")
+      expect(ledger.getBudget().deadlineAt).toBeNull()
+      ledger.startOrResume("ses_main")
+      expect(ledger.getBudget().deadlineAt).not.toBeNull()
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("multi-file publish preserves input order, blocks .git & symlinked export parents, and blocks whole-pub challenge bypass", () => {
+    const root = makeRoot()
+    const outside = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Publish & conclude invariants", "ses_main", root)
+      ledger.startOrResume("ses_main")
+      const n1 = ledger.proposeNode("ses_main", { question: "Produce report + appendix" })
+      const { task } = ledger.dispatchNode("ses_main", n1.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(task.id, "ses_n1", root)
+
+      // Publish report BEFORE appendix (alphabetically appendix < report): primary ref & export must stay #report.
+      const pub = ledger.publish("ses_n1", {
+        status: "complete",
+        summary: "Report with appendix",
+        items: [
+          { itemId: "report", content: "MAIN_REPORT_BODY" },
+          { itemId: "appendix", content: "APPENDIX_BODY" },
+        ],
+        isDeliverable: true,
+        exportTo: "out/report.md",
+      })
+      expect(pub.ref).toBe("pub/P-001#report")
+      expect(pub.publication.items.map((i) => i.itemId)).toEqual(["report", "appendix"])
+      expect(readFileSync(join(root, "out/report.md"), "utf8")).toBe("MAIN_REPORT_BODY")
+
+      // Export rejects .git and symlinked parent escaping root.
+      const sha = pub.publication.items[0]!.sha256
+      expect(() => exportObject(root, pub.ref, sha, ".git/hooks/pre-commit")).toThrow(/Cannot export inside/)
+      symlinkSync(outside, join(root, "escape-link"))
+      expect(() => exportObject(root, pub.ref, sha, "escape-link/nested/stolen.md")).toThrow(/escapes/)
+      expect(existsSync(join(outside, "nested/stolen.md"))).toBe(false)
+
+      // Challenging #report blocks answered even when finalRef is passed as whole-pub `pub/P-001`.
+      ledger.addRelation("ses_n1", {
+        sourceRef: "pub/P-001#appendix",
+        targetRef: "pub/P-001#report",
+        label: "challenges",
+        note: "Flaw in theorem 2",
+      })
+      ledger.finishTask("ses_n1", { state: "done", summary: "Done" })
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Trying to bypass via pub/P-001",
+          finalRef: "pub/P-001",
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"] },
+        }),
+      ).toThrow(/未处置的异议/)
+    } finally {
+      ledger.close()
+    }
+  })
+})
