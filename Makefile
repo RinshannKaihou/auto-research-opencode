@@ -9,4 +9,4 @@ typecheck:
 	cd plugin && node_modules/.bin/tsc -p tsconfig.json --noEmit
 
 check-line-budget:
-	@python3 -c 'import pathlib, sys; files=[p for p in pathlib.Path("plugin").rglob("*") if p.suffix in {".ts",".tsx"} and "node_modules" not in p.parts and "test" not in p.parts]; total=sum(len(p.read_text().splitlines()) for p in files); print(f"Production lines: {total} / 9614 budget ({len(files)} files)"); sys.exit(0 if total <= 9614 else 1)'
+	@bun -e 'const fs=require("node:fs"),p=require("node:path");function walk(d){let r=[];for(const e of fs.readdirSync(d,{withFileTypes:true})){if(e.name==="node_modules"||e.name==="test")continue;const f=p.join(d,e.name);if(e.isDirectory())r.push(...walk(f));else if(f.endsWith(".ts")||f.endsWith(".tsx"))r.push(f)}return r}const files=walk("plugin");const total=files.reduce((n,f)=>n+fs.readFileSync(f,"utf8").split(/\r?\n/).filter((_,i,a)=>!(i===a.length-1&&a[i]==="")).length,0);console.log("Production lines: "+total+" / 9614 budget ("+files.length+" files)");process.exit(total<=9614?0:1)'

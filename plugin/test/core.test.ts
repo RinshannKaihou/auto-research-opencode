@@ -165,6 +165,7 @@ describe("core ledger, artifacts, budget & query", () => {
       expect(readRes.text).toContain("Finding: X improves Y")
       expect("ref" in readRes).toBe(false)
       expect("path" in readRes).toBe(false)
+      expect("sha256" in readRes).toBe(false)
 
       ledger.finishSpecialist(spec.id, { status: "completed", exitVerified: true, reportText: "Verified counterexample." })
       ledger.finishTask("ses_n1", { state: "done", summary: "Experiment done" })
@@ -660,10 +661,11 @@ describe("core ledger, artifacts, budget & query", () => {
       expect(ledger.getKnowledge(kHop2.id)?.status).toBe("challenged")
       expect(ledger.getKnowledge(kMotivated.id)?.status).toBe("active")
 
-      // Resolve downstream challenged claims, yet concluding with boundPub (pinning retracted K-001@1) STILL blocks!
+      // Resolve downstream challenged claims with clean evidence, yet concluding with boundPub (pinning retracted K-001@1) STILL blocks!
       ledger.reviseKnowledge("ses_main", {
         ref: `knowledge/${kGrounded.id}@1`,
         statement: "Re-grounded on clean run",
+        evidenceRefs: [mRef],
         status: "active",
         reason: "re-evaluated",
       })
@@ -993,6 +995,157 @@ describe("core ledger, artifacts, budget & query", () => {
         review: { status: "unreviewed", refs: [], limitations: ["none"] },
       })
       expect(ok.conclusion.outcome).toBe("answered")
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("round-5 invariants: checks:[] / subset drop blocked, correct/narrow relation roll-forward, drop-evidence challenge launder blocked + impactedBy preserved, setBudget validation, >200 relations pagination, FULL/30000 pragmas", () => {
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      // PRAGMAs aligned with v0.2.11 conservative durability & contention tolerance.
+      const timeoutRow = ledger.db.query("PRAGMA busy_timeout").get() as { timeout?: number; busy_timeout?: number }
+      const syncRow = ledger.db.query("PRAGMA synchronous").get() as { synchronous: number }
+      expect(timeoutRow.timeout ?? timeoutRow.busy_timeout).toBe(30000)
+      expect(syncRow.synchronous).toBe(2) // FULL
+
+      ledger.initProject("Round-5 gate invariants", "ses_main", root)
+      ledger.startOrResume("ses_main")
+
+      // setBudget rejects NaN, Infinity, non-positive, and fractional integer limits without clobbering existing cap.
+      ledger.setBudget("ses_main", { maxTurns: 20, maxCost: 5.5 }, "valid baseline")
+      expect(() => ledger.setBudget("ses_main", { maxTurns: Number.NaN }, "nan")).toThrow(/正有限数/)
+      expect(() => ledger.setBudget("ses_main", { maxCost: Number.POSITIVE_INFINITY }, "inf")).toThrow(/正有限数/)
+      expect(() => ledger.setBudget("ses_main", { maxSeconds: -1 }, "neg")).toThrow(/正有限数/)
+      expect(() => ledger.setBudget("ses_main", { maxNodes: 1.5 }, "frac")).toThrow(/正整数/)
+      expect(() => ledger.setBudget("ses_main", { maxTurns: 0 }, "zero")).toThrow(/正有限数/)
+      expect(ledger.getBudget().maxTurns).toBe(20)
+      expect(ledger.getBudget().maxCost).toBe(5.5)
+      ledger.setBudget("ses_main", { maxTurns: null }, "clear turns")
+      expect(ledger.getBudget().maxTurns).toBeNull()
+
+      const mPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Metrics",
+        items: [{ itemId: "metrics", content: JSON.stringify({ p50: 10, p95: 42 }) }],
+      })
+      const reportPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Final report",
+        items: [{ itemId: "report", content: "Clean final report" }],
+      })
+
+      // 1. checks:[] and subset-dropping of failed checks are BOTH rejected; genuine check fix succeeds.
+      const goodCheck = { ref: mPub.ref, path: "/p50", op: "eq" as const, value: 10 }
+      const badCheck = { ref: mPub.ref, path: "/p95", op: "lt" as const, value: 20 }
+      const kFail = ledger.recordKnowledge("ses_main", {
+        kind: "claim",
+        statement: "p50=10 and p95<20",
+        evidenceRefs: [mPub.ref],
+        checks: [goodCheck, badCheck],
+      })
+      expect(kFail.checks[1]?.result).toBe("inconsistent")
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kFail.id}@1`,
+          checks: [],
+          reason: "try laundering via empty checks",
+        }),
+      ).toThrow(/不能传空 checks: \[\]/)
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kFail.id}@1`,
+          changeKind: "correct",
+          checks: [goodCheck],
+          reason: "try laundering by dropping only the failing check",
+        }),
+      ).toThrow(/不能仅删除失败检查/)
+      const kFailFixed = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kFail.id}@1`,
+        statement: "p50=10 and p95<50",
+        changeKind: "correct",
+        checks: [goodCheck, { ref: mPub.ref, path: "/p95", op: "lt", value: 50 }],
+        reason: "corrected p95 bound",
+      })
+      expect(kFailFixed.checks.every((c) => c.result === "consistent")).toBe(true)
+
+      // 2. Default/correct revision rolls forward outgoing grounded_in so later retraction still propagates!
+      const kBase = ledger.recordKnowledge("ses_main", { kind: "claim", statement: "Base finding" })
+      const kDerived = ledger.recordKnowledge("ses_main", { kind: "claim", statement: "Derived claim" })
+      ledger.addRelation("ses_main", {
+        sourceRef: `knowledge/${kDerived.id}@1`,
+        targetRef: `knowledge/${kBase.id}@1`,
+        label: "grounded_in",
+      })
+      const kDerivedV2 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kDerived.id}@1`,
+        statement: "Derived claim refined",
+        changeKind: "correct",
+        reason: "tighten phrasing & scope",
+      })
+      expect(kDerivedV2.rev).toBe(2)
+
+      const kBaseRetracted = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kBase.id}@1`,
+        changeKind: "retract",
+        reason: "base invalidated",
+      })
+      expect(kBaseRetracted.affected.knowledge).toContain(`knowledge/${kDerived.id}@2`)
+      expect(ledger.getKnowledge(kDerived.id)?.status).toBe("challenged")
+
+      // 3. Challenged cannot be cleared by dropping evidenceRefs: [] or passing a fake ref; genuine replacement preserves impactedBy audit trail.
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kDerived.id}@2`,
+          statement: "Derived restated without evidence",
+          evidenceRefs: [],
+          changeKind: "correct",
+          reason: "drop evidence",
+        }),
+      ).toThrow(/至少一条有效的 evidence_refs/)
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kDerived.id}@2`,
+          statement: "Derived restated with fake evidence",
+          evidenceRefs: ["pub/P-999#missing"],
+          changeKind: "correct",
+          reason: "fake ref",
+        }),
+      ).toThrow(/必须指向已存在的有效引用/)
+
+      const kDerivedV3 = ledger.reviseKnowledge("ses_main", {
+        ref: `knowledge/${kDerived.id}@2`,
+        statement: "Derived re-verified on clean metrics",
+        evidenceRefs: [mPub.ref],
+        changeKind: "correct",
+        reason: "re-verified independently",
+      })
+      expect(kDerivedV3.status).toBe("active")
+      expect(kDerivedV3.impactedBy.some((t) => t.from === `knowledge/${kBase.id}@2`)).toBe(true)
+
+      // 4. Relations query paginates cleanly past 200 items with accurate total.
+      for (let i = 0; i < 210; i++) {
+        ledger.addRelation("ses_main", {
+          sourceRef: mPub.ref,
+          targetRef: reportPub.ref,
+          label: "complements",
+          note: `rel-${i}`,
+        })
+      }
+      const page2 = queryLedger(ledger, { collection: "relations", offset: 200, limit: 20 }) as any
+      expect(page2.total).toBeGreaterThanOrEqual(212)
+      expect(page2.items.length).toBeGreaterThanOrEqual(12)
+
+      // Conclude succeeds cleanly once genuine fix is recorded.
+      const done = ledger.conclude("ses_main", {
+        summary: "Clean after round-5 fixes",
+        finalRef: reportPub.ref,
+        outcome: "answered",
+        gaps: [],
+        review: { status: "unreviewed", refs: [], limitations: ["none"] },
+      })
+      expect(done.conclusion.outcome).toBe("answered")
     } finally {
       ledger.close()
     }

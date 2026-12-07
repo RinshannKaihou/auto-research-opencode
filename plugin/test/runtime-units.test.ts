@@ -108,10 +108,25 @@ describe("context, ten tools, guards, and commands", () => {
     expect(keepsTool("research_read_input", true, "specialist", ["research_read_input"])).toBe(true)
     expect(keepsTool("read", true, "specialist", ["research_read_input"])).toBe(false)
 
-    // Validation catches missing required fields.
+    // Validation catches missing required fields and rejects undeclared extra fields (additionalProperties: false).
     const dispatchSpec = TOOLS.find((t) => t.name === "research_dispatch")!.parameters
     expect(() => validateArgs({}, dispatchSpec)).toThrow(/node_id is required/)
+    expect(() => validateArgs({ node_id: "X-001", extra: 1 }, dispatchSpec)).toThrow(/Unknown parameter: extra/)
     expect(validateArgs({ node_id: "X-001" }, dispatchSpec)).toEqual({ node_id: "X-001" })
+
+    const concludeSpec = TOOLS.find((t) => t.name === "research_conclude")!.parameters
+    expect(() =>
+      validateArgs(
+        {
+          summary: "ok",
+          final_ref: "pub/P-001#r",
+          outcome: "answered",
+          gaps: [],
+          review: { status: "unreviewed", refs: [], limitations: ["none"], typo: true },
+        },
+        concludeSpec,
+      ),
+    ).toThrow(/review\.typo is not an allowed parameter/)
   })
 
   test("coordinator loop guard warns, blocks, interrupts, and resets on advancing tool", () => {

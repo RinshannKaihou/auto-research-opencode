@@ -90,9 +90,9 @@ export class SessionRegistry {
     const db = new Database(this.path, { readwrite: true, create: true })
     try {
       db.exec(`
-        PRAGMA busy_timeout = 5000;
+        PRAGMA busy_timeout = 30000;
         PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
+        PRAGMA synchronous = FULL;
         CREATE TABLE IF NOT EXISTS sessions (
           session_id TEXT PRIMARY KEY,
           root TEXT NOT NULL,

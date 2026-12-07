@@ -1,6 +1,6 @@
 # Auto Research · OpenCode V2 自主研究插件（v1 精简架构）
 
-> **当前分支**：`cursor/v1-slim-refactor`（基于 `v0.2.11` 架构重构，生产代码较 `v0.2.11` 缩减 **~74%**，由原 TS + Python 双进程重构为**全 TypeScript / Bun + `bun:sqlite` 单进程**架构）。
+> **当前分支**：`cursor/v1-slim-refactor`（基于 `v0.2.11` 架构重构，生产代码较 `v0.2.11` 缩减 **~73%**，由原 TS + Python 双进程重构为**全 TypeScript / Bun + `bun:sqlite` 单进程**架构）。
 
 给出一个研究目标，插件在 OpenCode V2 里驱动模型自动完成规划、派发、实验、独立专家复核、综合和结项，中间无需反复催促。你可以随时插话指导、暂停或停止；所有节点、冻结材料、知识修订和结论均保存在项目目录 `.research/ledger.sqlite3` 中。
 
@@ -90,9 +90,9 @@
   - `research_publish` 支持顶层与逐条目绑定 `knowledge_refs`（固定到精确 `@rev`）；
   - `research_record(action="knowledge"|"revise")` 支持 RFC 6901 JSON 字段检查 `checks[]`（`eq`/`approx`/`lt`/`le`/`gt`/`ge`），写入时自动核验，存在 `inconsistent` 或 `not_checkable` 检查时禁止 `answered` 结项；
   - `research_record(action="relate")` 区分依据（`grounded_in` / `depends_on`）与动因（`motivated_by`），支持结构化审阅元数据（`review_kind` / `result` / `limitations`）；
-  - `research_record(action="revise")` 支持 `change_kind`（`retract`/`correct`/`narrow`/`reword`）与版本精确影响传播（`retract`/`correct`/`narrow` 均禁止声明 `affected_scope_mode="none"`；仅沿 `grounded_in`/`depends_on`/`evidence_refs` 自动将下游活跃主张标为 `challenged`，不沿 `motivated_by` 误传；`reword` 严守纯文案且保留挑战状态与关系前滚）；绑定已撤回/变更主张的终稿禁止 `answered` 结项。
+  - `research_record(action="revise")` 支持 `change_kind`（`retract`/`correct`/`narrow`/`reword`）与版本精确影响传播（`retract`/`correct`/`narrow` 均禁止声明 `affected_scope_mode="none"`；仅沿 `grounded_in`/`depends_on`/`evidence_refs` 自动将下游活跃主张标为 `challenged`，不沿 `motivated_by` 误传；非撤回修订均前滚有效依据边，存在未通过检查时禁止用空 `checks: []` 或单删失败检查洗白，解除 `challenged` 需提供非空有效 `evidence_refs` 并保留 `impacted_by` 审计轨迹）；绑定已撤回/变更主张的终稿禁止 `answered` 结项。
 - **有意移除的 v0.2.x 复杂子系统**：
-  - 移除独立 Python 后端（`src/auto_research/`）、133 个 stdio JSONL RPC 及打包同步脚本；旧 27 个模型工具收口为 10 个正交工具；
+  - 移除独立 Python 后端（`src/auto_research/`）、133 个 `method ==` 分支（含 `method in` 集合共 139 个）stdio JSONL RPC 及打包同步脚本；旧 27 个模型工具（22 个静态定义 + 5 个 `narrow()` 窄写工具）收口为 10 个正交工具；
   - 移除 E3 多路线探索 4 工具子系统（`research_exploration`/`research_scope`/`research_route`/`research_decide`，保留轻量 `route_tag` 与 `depends_on`）、evidence-v1 结论草案/自动附录（`research_prepare_conclusion`/`draft_id`，改为单一必填 `research_conclude` 契约）；
   - 移除独立审阅义务与销项流（`research_dispose`/`research_narrow_scope`/`research_review_scope`）、checkpoint 投递回执 CAS、`execution_refs`/`preserve_sources` 执行来源追踪、`research_snapshot`、`research_consume`、`workspace-probe`、`maintenance_cli` 及旧斜杠管理子命令（`takeover`/`detach`/`exploration`/`recover`）；
   - 移除外部 TLA+/TLC 形式化验证脚本（`spec/`、`scripts/verify_specialist_lifecycle.py`），改为 `make test` 内置的 Bun 并发回归测试（仅覆盖指定交错场景，不等同于 TLC 全状态空间穷举）；

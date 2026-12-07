@@ -6,7 +6,7 @@
 import { Plugin } from "@opencode/plugin"
 import { buildBoardNodes, buildBoardOutputs, buildBoardOverview, buildSessionStatus, queryLedger } from "./src/core/query"
 import { findLegacyProjectRoot, legacyLedgerError } from "./src/core/registry"
-import type { ModelRef } from "./src/core/types"
+import { ResearchError, type ModelRef } from "./src/core/types"
 import { ResearchRpc } from "./rpc"
 import { USAGE, errorText } from "./src/runtime/commands"
 import { ResearchEngine, type SessionHost } from "./src/runtime/engine"
@@ -231,8 +231,12 @@ export default Plugin.define({
           if (root && hub.openLedger(root).markSpecialistExitVerifiedBySession(sessionID)) {
             hub.notifyChanged(root)
           }
-        } catch {
+        } catch (error) {
           // Isolate stale/missing project ledgers so one bad registry entry never kills the event loop.
+          const expected = error instanceof ResearchError && ["project_not_found", "not_associated"].includes(error.code)
+          if (!expected) {
+            process.stderr.write(`auto-research observeSpecialist warning: ${error instanceof Error ? error.message : String(error)}\n`)
+          }
         }
       }
     }

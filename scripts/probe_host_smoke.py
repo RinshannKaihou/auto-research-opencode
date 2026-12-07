@@ -36,6 +36,8 @@ def request(base, path, password, payload=None, directory=None):
 
 def main():
     opencode_bin = sys.argv[1] if len(sys.argv) > 1 else "opencode"
+    ver_proc = subprocess.run([opencode_bin, "--version"], capture_output=True, text=True)
+    host_version = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()[0] if (ver_proc.stdout or ver_proc.stderr) else "unknown"
     plugin_dir = (Path(__file__).resolve().parents[1] / "plugin").resolve()
     with tempfile.TemporaryDirectory(prefix="ari-v1-smoke-") as tmp:
         root = Path(tmp)
@@ -139,6 +141,7 @@ def main():
                 ledger_exists = (workspace / ".research" / "ledger.sqlite3").exists()
                 result = {
                     "ok": True,
+                    "host_version": host_version,
                     "init_status": 200,
                     "budget_status": st_b,
                     "session_status": st_s,

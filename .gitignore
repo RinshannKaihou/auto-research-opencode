@@ -3,6 +3,7 @@
 workspaces/
 __pycache__/
 *.py[cod]
+.uv-cache/
 
 # A directory or a symlink to a shared install.
 /plugin/node_modules

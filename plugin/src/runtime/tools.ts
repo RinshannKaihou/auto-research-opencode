@@ -61,8 +61,15 @@ function validateValue(value: unknown, spec: Spec, path: string): void {
   }
   if (spec.type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${path} must be an object`)
-    for (const [k, child] of Object.entries(spec.properties ?? {})) {
-      validateValue((value as Record<string, unknown>)[k], child, `${path}.${k}`)
+    const obj = value as Record<string, unknown>
+    const props = spec.properties ?? {}
+    if (spec.additionalProperties !== true && spec.properties) {
+      for (const k of Object.keys(obj)) {
+        if (!(k in props)) throw new Error(`${path}.${k} is not an allowed parameter`)
+      }
+    }
+    for (const [k, child] of Object.entries(props)) {
+      validateValue(obj[k], child, `${path}.${k}`)
     }
   }
   if (spec.enum && !spec.enum.includes(value)) throw new Error(`${path} must be one of ${spec.enum.join(", ")}`)
@@ -72,10 +79,14 @@ export function validateArgs(args: unknown, specs: Record<string, Spec>): Record
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new Error("tool arguments must be an object")
   }
-  for (const [name, spec] of Object.entries(specs)) {
-    validateValue((args as Record<string, unknown>)[name], spec, name)
+  const obj = args as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (!(key in specs)) throw new Error(`Unknown parameter: ${key}`)
   }
-  return args as Record<string, any>
+  for (const [name, spec] of Object.entries(specs)) {
+    validateValue(obj[name], spec, name)
+  }
+  return obj
 }
 
 const SPECIALIST_TASK_SPEC: Spec = {

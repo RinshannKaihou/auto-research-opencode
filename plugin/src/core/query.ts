@@ -79,7 +79,7 @@ export function queryLedger(ledger: ResearchLedger, input: QueryInput): Record<s
     case "relations":
       return paginate(ledger.listRelations())
     case "events":
-      return paginate(ledger.listEvents(200, input.kind))
+      return paginate(ledger.listEvents(null, input.kind))
     default:
       throw new ResearchError("invalid_collection", `未知查询集合：${String(collection)}`)
   }
@@ -108,9 +108,14 @@ export function readSpecialistInput(
   }
   const resolved = ledger.resolveObjectSha(targetRef)
   const slice = readObjectSlice(ledger.root, resolved.sha256, offset, limit)
+  if (spec.mode === "blind") {
+    const { sha256: _redacted, ...blindSlice } = slice
+    return { input: inputName, ...blindSlice }
+  }
   return {
     input: inputName,
-    ...(spec.mode === "blind" ? {} : { ref: targetRef, path: resolved.relPath }),
+    ref: targetRef,
+    path: resolved.relPath,
     ...slice,
   }
 }
