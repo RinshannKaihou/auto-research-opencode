@@ -169,12 +169,12 @@ function messageID(item: any): string {
   return String(item?.id ?? item?.info?.id ?? "")
 }
 
-function probeWithin<T>(work: Promise<T>, fallback: T, ms = HOST_PROBE_MS): Promise<T> {
+function probeWithin<T>(work: Promise<T>, fallback: T | (() => T), ms = HOST_PROBE_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   return Promise.race([
     work,
     new Promise<T>((resolve) => {
-      timer = setTimeout(() => resolve(fallback), ms)
+      timer = setTimeout(() => resolve(typeof fallback === "function" ? (fallback as () => T)() : fallback), ms)
     }),
   ]).finally(() => clearTimeout(timer))
 }
@@ -280,15 +280,16 @@ export class Specialists {
   }
 
   private childBusy(child: string): Promise<boolean> {
+    const fallback = () => this.appearsBusy(child)
     const probe = (async (): Promise<boolean> => {
       try {
         if (this.host.busy) return (await this.host.busy(child)) === true
-        return this.appearsBusy(child)
+        return fallback()
       } catch {
-        return true
+        return fallback()
       }
     })()
-    return probeWithin(probe, true)
+    return probeWithin(probe, fallback)
   }
 
   toolsOf(sessionID: string): readonly string[] {

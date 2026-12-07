@@ -157,9 +157,9 @@ export default Plugin.define({
         if (typeof probe !== "function") return specialists.appearsBusy(sessionID)
         try {
           const res = await within(Promise.resolve(probe({ sessionID })), 2_000)
-          return res === undefined ? true : Boolean(res)
+          return res === undefined ? specialists.appearsBusy(sessionID) : Boolean(res)
         } catch {
-          return true
+          return specialists.appearsBusy(sessionID)
         }
       },
     }

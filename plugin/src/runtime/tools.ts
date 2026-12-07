@@ -244,7 +244,7 @@ export const TOOLS: readonly ToolDef[] = [
         },
       },
       ref: { type: "string", description: "Target knowledge/K-xxx@rev for action='revise'" },
-      status: { type: "string", enum: ["active", "challenged", "superseded", "retracted"] },
+      status: { type: "string", enum: ["active", "challenged", "retracted"] },
       change_kind: { type: "string", enum: ["retract", "correct", "narrow", "reword"], description: "Change semantics for action='revise'" },
       affected_scope_mode: { type: "string", enum: ["versions", "none", "unknown"], description: "Which prior versions are invalidated on revise" },
       affected_scope: { type: "array", items: { type: "string" }, description: "Exact versions (knowledge/K-xxx@rev) when affected_scope_mode='versions'" },

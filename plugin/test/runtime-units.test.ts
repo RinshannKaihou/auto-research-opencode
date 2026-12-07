@@ -127,6 +127,12 @@ describe("context, ten tools, guards, and commands", () => {
         concludeSpec,
       ),
     ).toThrow(/review\.typo is not an allowed parameter/)
+
+    // Tool schema forbids internal status='superseded' on research_record(action='revise').
+    const recordSpec = TOOLS.find((t) => t.name === "research_record")!.parameters
+    expect(() =>
+      validateArgs({ action: "revise", ref: "knowledge/K-001@1", status: "superseded", reason: "bypass" }, recordSpec),
+    ).toThrow(/status must be one of active, challenged, retracted/)
   })
 
   test("coordinator loop guard warns, blocks, interrupts, and resets on advancing tool", () => {

@@ -1558,6 +1558,14 @@ export class ResearchLedger {
         throw new ResearchError("revision_conflict", `${parsed.id} 当前最新版本为 @${current.rev}，请基于最新版修订`)
       }
 
+      if (input.status !== undefined) {
+        if (input.status === "superseded") {
+          throw new ResearchError("invalid_change", "superseded 是内部版本更替标记，不能由调用方设置")
+        }
+        if (!["active", "challenged", "retracted"].includes(input.status)) {
+          throw new ResearchError("invalid_change", `非法知识状态：${String(input.status)}`)
+        }
+      }
       const retracts = input.status === "retracted" || input.changeKind === "retract"
       if (input.status === "retracted" && input.changeKind && input.changeKind !== "retract") {
         throw new ResearchError("invalid_change", "撤回知识必须使用 change_kind='retract'")
@@ -1736,7 +1744,7 @@ export class ResearchLedger {
             .run(newRef, r.target_ref, r.label, r.review_kind, r.review_result, r.limitations_json, r.note, r.author_node_id, now)
         }
       }
-      if (changeKind === "reword") {
+      if (changeKind === "reword" || nextStatus === "challenged") {
         const carryChallenges = this.db
           .query(
             "SELECT source_ref, label, review_kind, review_result, limitations_json, note, author_node_id FROM relations WHERE target_ref = ? AND (label = 'challenges' OR review_result = 'challenges')",

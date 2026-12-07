@@ -900,6 +900,30 @@ describe("autonomous engine, hooks, and TLA-safe specialists", () => {
         reloaded.noteBusy("ses_sp_live", "idle")
         await reloaded.reconcileUnverified(root, n1.id)
         expect(ledger.getSpecialist(spRow.id)?.exitVerified).toBe(true)
+
+        // When host.busy throws: still fail-closed for unobserved sessions, yet honors positive idle observation!
+        const sp2 = ledger.createSpecialist("ses_n1", {
+          label: "throw-busy-sp",
+          prompt: "work",
+          mode: "research",
+          inputs: [],
+          tools: ["read"],
+          fanoutLimit: 1,
+        })
+        ledger.bindSpecialistSession(sp2.id, "ses_sp_throw", root)
+        ledger.finishSpecialist(sp2.id, { status: "unverified", exitVerified: false, error: "stop timed out" })
+        const throwingHost: SessionHost = {
+          ...hostNoBusy,
+          busy: async () => {
+            throw new Error("host busy RPC hung")
+          },
+        }
+        const spMgr = new Specialists(hub, throwingHost, () => undefined, 1, 5_000, 100, 30, 30)
+        await spMgr.reconcileUnverified(root, n1.id)
+        expect(ledger.getSpecialist(sp2.id)?.exitVerified).toBe(false)
+        spMgr.noteBusy("ses_sp_throw", "idle")
+        await spMgr.reconcileUnverified(root, n1.id)
+        expect(ledger.getSpecialist(sp2.id)?.exitVerified).toBe(true)
       } finally {
         engine.dispose()
         hub.closeAll()

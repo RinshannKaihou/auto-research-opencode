@@ -1046,6 +1046,21 @@ describe("core ledger, artifacts, budget & query", () => {
         checks: [goodCheck, badCheck],
       })
       expect(kFail.checks[1]?.result).toBe("inconsistent")
+      // Caller cannot move a claim out of active/challenged scans by setting status='superseded' or an unknown status.
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kFail.id}@1`,
+          status: "superseded",
+          reason: "try laundering via superseded",
+        }),
+      ).toThrow(/superseded 是内部版本更替标记/)
+      expect(() =>
+        ledger.reviseKnowledge("ses_main", {
+          ref: `knowledge/${kFail.id}@1`,
+          status: "archived" as any,
+          reason: "bogus status",
+        }),
+      ).toThrow(/非法知识状态/)
       expect(() =>
         ledger.reviseKnowledge("ses_main", {
           ref: `knowledge/${kFail.id}@1`,
