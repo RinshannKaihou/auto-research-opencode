@@ -1043,4 +1043,185 @@ describe("autonomous engine, hooks, and TLA-safe specialists", () => {
       }
     }
   })
+
+  test("P0-1 wait+failed preserves wait and wakes cleanly; P0-2 backoff retries to ERROR_LIMIT=4 and cancels cleanly; P2-1 clears specialist active_exec; P2-2 retries empty failed specialist once", async () => {
+    // 1. P0-1: Post-wait failed turn on main keeps pauseReason='wait', never increments errorStreak, and wakes when node finishes.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1, undefined, undefined, [10, 15, 20])
+      try {
+        await engine.auto("ses_main", root, "Wait + 429 regression")
+        const ledger = hub.openLedger(root)
+        engine.onExecutionStarted("ses_main", "exec_m1")
+        const n1 = ledger.proposeNode("ses_main", { question: "Compute lemma" })
+        const d1: any = await engine.dispatch("ses_main", n1.id)
+        const nodeSid = host.created[0]!.id
+        await engine.wait("ses_main", { taskIds: [d1.task_id] })
+
+        // Simulate 429 failing main's post-wait closing step twice: MUST stay in wait, zero retries sent!
+        const beforeFail = host.synthetics.length
+        await engine.onExecutionEnded("ses_main", "failed")
+        await engine.onExecutionEnded("ses_main", "failed")
+        await new Promise((r) => setTimeout(r, 30))
+        expect(ledger.getSession("ses_main")?.pauseReason).toBe("wait")
+        expect(ledger.getSession("ses_main")?.errorStreak).toBe(0)
+        expect(host.synthetics.length).toBe(beforeFail)
+
+        // Node finishes => deliverNodeReport wakes main cleanly!
+        await engine.finishNode(nodeSid, { state: "done", summary: "Lemma proved" })
+        await engine.onExecutionEnded(nodeSid, "succeeded")
+        expect(ledger.getSession("ses_main")?.pauseReason).toBeNull()
+        expect(host.synthetics.at(-1)?.sessionID).toBe("ses_main")
+        expect(host.synthetics.at(-1)?.resume).toBe(true)
+        expect(host.synthetics.at(-1)?.text).toContain("Lemma proved")
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // 2. P0-1 edge case: awaited task finished before main's post-wait failed turn ended => clears wait and schedules resume.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1, undefined, undefined, [10, 15, 20])
+      try {
+        await engine.auto("ses_main", root, "Wait already satisfied before failed")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Fast node" })
+        const d1: any = await engine.dispatch("ses_main", n1.id)
+        const nodeSid = host.created[0]!.id
+        await engine.wait("ses_main", { taskIds: [d1.task_id] })
+        await engine.finishNode(nodeSid, { state: "done", summary: "Already done" })
+        // Force pauseReason='wait' to simulate race where task finished before failed post-wait arrived.
+        ledger.setSessionPause("ses_main", "wait", [d1.task_id])
+        const before = host.synthetics.length
+        await engine.onExecutionEnded("ses_main", "failed")
+        expect(ledger.getSession("ses_main")?.pauseReason).toBeNull()
+        await new Promise((r) => setTimeout(r, 30))
+        expect(host.synthetics.length).toBe(before + 1)
+        expect(host.synthetics.at(-1)?.sessionID).toBe("ses_main")
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // 3. P0-2: Exponential backoff retries 3 times (streak 1..3), pauses/fails at ERROR_LIMIT=4, and cancels cleanly on pause.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1, undefined, undefined, [15, 15, 15])
+      try {
+        await engine.auto("ses_main", root, "Backoff retry test")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Flaky node" })
+        const d1: any = await engine.dispatch("ses_main", n1.id)
+        const nodeSid = host.created[0]!.id
+
+        // Fail 1..3 schedule delayed retries without failing the node task yet.
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          const before = host.synthetics.length
+          await engine.onExecutionEnded(nodeSid, "failed")
+          // Not sent synchronously (0ms); fires after backoff delay.
+          expect(host.synthetics.length).toBe(before)
+          expect(ledger.getTask(d1.task_id)?.status).toBe("running")
+          await new Promise((r) => setTimeout(r, 30))
+          expect(host.synthetics.length).toBe(before + 1)
+          expect(host.synthetics.at(-1)?.text).toContain(`第 ${attempt}/3 次`)
+        }
+        // 4th consecutive failure reaches ERROR_LIMIT=4 => task fails and reports to main.
+        await engine.onExecutionEnded(nodeSid, "failed")
+        expect(ledger.getTask(d1.task_id)?.status).toBe("failed")
+        expect(host.synthetics.at(-1)?.sessionID).toBe("ses_main")
+
+        // Pending backoff timer on main is cancelled cleanly by pause().
+        const beforePauseFail = host.synthetics.length
+        await engine.onExecutionEnded("ses_main", "failed")
+        await engine.pause("ses_main", root)
+        await new Promise((r) => setTimeout(r, 35))
+        expect(host.synthetics.length).toBe(beforePauseFail)
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+
+    // 4. P2-1 & P2-2: Specialist execution.ended clears active_exec; empty failed specialist retries once and completes.
+    {
+      const root = makeRoot()
+      const host = makeFakeHost()
+      const hub = new StoreHub(root, join(root, "reg.sqlite3"))
+      const engine = new ResearchEngine(hub, host, 1)
+      const sp = new Specialists(hub, host, () => undefined, 2, 5_000, 500, 50, 50, 10)
+      try {
+        await engine.auto("ses_main", root, "Specialist cleanup & retry")
+        const ledger = hub.openLedger(root)
+        const n1 = ledger.proposeNode("ses_main", { question: "Parent node" })
+        const d1: any = await engine.dispatch("ses_main", n1.id)
+        const nodeSid = host.created[0]!.id
+        // Also verify kickoff prompt carries parent_id when a child node is launched.
+        const nChild = ledger.proposeNode("ses_main", { question: "Child follow-up", parentId: n1.id })
+        const childDisp: any = await engine.dispatch("ses_main", nChild.id)
+        expect(childDisp.node_id).toBe(nChild.id)
+
+        // P2-1: specialist active_exec cleared on onExecutionEnded without triggering continuation.
+        const specRow = ledger.createSpecialist(nodeSid, {
+          label: "exec-cleanup",
+          prompt: "ok",
+          mode: "research",
+          inputs: [],
+          tools: ["read"],
+          fanoutLimit: 2,
+        })
+        ledger.bindSpecialistSession(specRow.id, "ses_sp_clean", root)
+        hub.register("ses_sp_clean", root, "specialist", n1.id, specRow.id)
+        engine.onExecutionStarted("ses_sp_clean", "exec_sp_1")
+        expect(ledger.getSession("ses_sp_clean")?.activeExec).toBe("exec_sp_1")
+        const synBefore = host.synthetics.length
+        await engine.onExecutionEnded("ses_sp_clean", "succeeded")
+        expect(ledger.getSession("ses_sp_clean")?.activeExec).toBeNull()
+        expect(host.synthetics.length).toBe(synBefore)
+        ledger.finishSpecialist(specRow.id, { status: "completed", exitVerified: true, reportText: "done" })
+
+        // P2-2: Specialist turn fails with empty text once (e.g. ECONNRESET/429), retries once, and completes cleanly.
+        let specTurns = 0
+        const origSyn = host.synthetic.bind(host)
+        host.synthetic = async (sid, text, label, resume, msgID) => {
+          await origSyn(sid, text, label, resume, msgID)
+          if (sid !== "ses_main" && sid !== nodeSid) {
+            specTurns++
+            if (specTurns === 1) {
+              setTimeout(() => host.finishTurn(sid, "", "failed"), 5)
+            } else {
+              setTimeout(() => host.finishTurn(sid, "Recovered audit report after retry.", "succeeded"), 5)
+            }
+          }
+        }
+        const retryRes: any = await sp.delegate(nodeSid, { label: "retry-spec", question: "Verify proof" })
+        expect(specTurns).toBe(2)
+        expect(retryRes.status).toBe("completed")
+        expect(retryRes.exit_verified).toBe(true)
+        expect(retryRes.preview).toContain("Recovered audit report")
+        expect(retryRes.delegation_hint).toBeUndefined()
+
+        // Blind mode rejects empty inputs[] immediately without spawning a session.
+        await expect(
+          sp.delegate(nodeSid, { label: "empty-blind", question: "Audit nothing", context_mode: "blind", inputs: [] }),
+        ).rejects.toThrow(/必须提供非空 inputs/)
+
+        // Once a node reaches >= 3 specialists, formatResult appends a non-blocking delegation_hint brake.
+        const thirdRes: any = await sp.delegate(nodeSid, { label: "third-spec", question: "Extra check" })
+        expect(thirdRes.status).toBe("completed")
+        expect(thirdRes.delegation_hint).toContain("本节点已委派 3 次专家")
+      } finally {
+        engine.dispose()
+        hub.closeAll()
+      }
+    }
+  })
 })

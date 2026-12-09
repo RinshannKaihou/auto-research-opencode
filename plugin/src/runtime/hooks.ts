@@ -88,6 +88,7 @@ export async function runResearchTool(
           parentId: args.parent_id ? String(args.parent_id) : null,
           dependsOn: Array.isArray(args.depends_on) ? args.depends_on.map(String) : [],
           routeTag: args.route_tag ? String(args.route_tag) : null,
+          root: args.root === true,
         })
       }
       deps.hub.notifyChanged(entry.root)

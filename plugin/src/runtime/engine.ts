@@ -6,7 +6,7 @@
  */
 import { randomUUID } from "node:crypto"
 import { appendObservation, checkBudgetExhausted, formatBudgetText } from "../core/budget"
-import type { ConcludeInput } from "../core/ledger"
+import type { ConcludeInput, ResearchLedger } from "../core/ledger"
 import { findLegacyProjectRoot, hasCoexistingLegacyLedger, legacyLedgerError } from "../core/registry"
 import {
   ResearchError,
@@ -14,13 +14,15 @@ import {
   type CommandResult,
   type ModelRef,
   type PermissionRule,
+  type SessionRow,
   type TaskRow,
 } from "../core/types"
 import { sessionTitle } from "./guards"
 import type { StoreHub } from "./store-hub"
 
 const IDLE_LIMIT = 3
-const ERROR_LIMIT = 2
+const ERROR_LIMIT = 4
+const RETRY_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000]
 
 export interface SessionHost {
   create(
@@ -43,6 +45,7 @@ export class ResearchEngine {
   private readonly expectedInterrupts = new Set<string>()
   private readonly finishingMarks = new Map<string, { execId: string; kind: "wait" | "finish"; step?: string }>()
   private readonly deadlineTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly retryTimers = new Map<string, { root: string; generation: number; timer: ReturnType<typeof setTimeout> }>()
   private readonly completedShellIds = new Set<string>()
 
   constructor(
@@ -51,6 +54,7 @@ export class ResearchEngine {
     private readonly concurrency = 1,
     private readonly onStopSpecialists?: (root: string) => Promise<void>,
     private readonly onSessionAssociated?: (sessionId: string, root: string) => Promise<void>,
+    private readonly retryDelaysMs: readonly number[] = RETRY_BACKOFF_MS,
   ) {}
 
   modelFor(root: string): ModelRef | undefined {
@@ -139,6 +143,7 @@ export class ResearchEngine {
       const cur = existing.getProject()
       return Boolean(cur && cur.state === "running" && cur.generation === expectedGen)
     }
+    this.clearRetriesForRoot(existing.root)
     this.hub.notifyChanged(existing.root)
     this.refreshDeadline(existing.root)
 
@@ -250,6 +255,7 @@ export class ResearchEngine {
       throw new ResearchError("project_not_found", "当前目录没有研究项目")
     }
     ledger.pauseProject("user_pause", sessionId)
+    this.clearRetriesForRoot(ledger.root)
     this.clearDeadline(ledger.root)
     this.hub.notifyChanged(ledger.root)
     return { message: "已软暂停自主研究：当前进行中的轮次可自然收尾，不会启动新轮次或新节点。用 /research auto 恢复。" }
@@ -263,6 +269,7 @@ export class ResearchEngine {
       throw new ResearchError("project_not_found", "当前目录没有研究项目")
     }
     const { cancelledTasks, activeSessions } = ledger.stopProject(sessionId)
+    this.clearRetriesForRoot(ledger.root)
     this.clearDeadline(ledger.root)
     for (const sid of activeSessions) this.expectedInterrupts.add(sid)
     await Promise.all([
@@ -363,6 +370,7 @@ export class ResearchEngine {
   async conclude(sessionId: string, input: ConcludeInput): Promise<Record<string, unknown>> {
     const { ledger } = this.hub.ledgerForSession(sessionId)
     const res = ledger.conclude(sessionId, input)
+    this.clearRetriesForRoot(ledger.root)
     this.clearDeadline(ledger.root)
     this.hub.notifyChanged(ledger.root)
     return {
@@ -377,6 +385,7 @@ export class ResearchEngine {
     const { ledger } = this.hub.ledgerForSession(sessionId)
     const { autoResumed } = ledger.recordUserGuidance(sessionId, text)
     if (autoResumed) {
+      this.clearRetry(sessionId)
       this.hub.notifyChanged(ledger.root)
       await this.sendTurn(ledger.root, sessionId, "【Research 自动推进】收到你的回复，已记录并恢复自主推进。", "恢复推进").catch(() => {})
     }
@@ -385,6 +394,7 @@ export class ResearchEngine {
   // ---------- Event Handlers ----------
 
   onExecutionStarted(sessionId: string, execId: string): void {
+    this.clearRetry(sessionId)
     const root = this.hub.rootOf(sessionId)
     if (!root) return
     const ledger = this.hub.openLedger(root)
@@ -400,9 +410,10 @@ export class ResearchEngine {
     const ledger = this.hub.openLedger(root)
     const sess = ledger.getSession(sessionId)
     const project = ledger.getProject()
-    if (!sess || !project || sess.role === "specialist") return
+    if (!sess || !project) return
 
     ledger.setSessionExec(sessionId, null)
+    if (sess.role === "specialist") return
     this.clearFinishing(sessionId)
     const wrote = this.wroteInTurn.delete(sessionId)
     const expectedStop = this.expectedInterrupts.delete(sessionId)
@@ -437,10 +448,18 @@ export class ResearchEngine {
     }
 
     if (outcome === "failed") {
+      if (sess.role === "main" && sess.pauseReason === "wait") {
+        if (this.hasPendingWait(ledger, sess)) {
+          appendObservation(root, { phase: "wait_post_turn_failed", session_id: sessionId, waiting: sess.waiting })
+          return
+        }
+        ledger.setSessionPause(sessionId, null, [])
+      }
       const streak = sess.errorStreak + 1
       ledger.updateTurnCounters(sessionId, { errorStreak: streak })
       if (streak < ERROR_LIMIT) {
-        await this.sendTurn(root, sessionId, "【Research 自动推进】上一轮执行出错，自动重试一次。", "错误重试")
+        const delay = this.retryDelaysMs[Math.min(streak - 1, Math.max(0, this.retryDelaysMs.length - 1))] ?? 0
+        this.scheduleRetry(root, sessionId, project.generation, streak, delay)
         return
       }
       if (sess.role === "node" && sess.taskId) {
@@ -543,6 +562,7 @@ export class ResearchEngine {
     const project = ledger.getProject()
     const sess = ledger.getSession(sessionId)
     if (project?.state === "running" && sess && !sess.pauseReason) {
+      this.clearRetry(sessionId)
       await this.sendTurn(root, sessionId, "【Research 自动推进】后台命令已完成，请检查结果并继续推进。", "后台命令完成")
     }
   }
@@ -616,6 +636,7 @@ export class ResearchEngine {
       const prompt = [
         `【Research 自动推进】开始执行节点 ${node.id}（任务 ${task.id}）。`,
         `研究问题：${node.question}`,
+        node.parentId ? `父节点：${node.parentId}` : "",
         node.dependsOn.length ? `前置依赖节点：${node.dependsOn.join("、")}` : "",
         `工作目录：${node.workspacePath}`,
         "请在工作目录内开展实验，用 research_publish 发布成果、research_record 记录发现，完成后调用 research_finish。",
@@ -654,6 +675,7 @@ export class ResearchEngine {
       })
     const shouldWake = project?.state === "running" && !waitingOtherActive && (main.pauseReason === "wait" || !main.pauseReason)
     if (shouldWake) {
+      this.clearRetry(main.sessionId)
       ledger.setSessionPause(main.sessionId, null, [])
       this.hub.notifyChanged(root)
       await this.sendTurn(root, main.sessionId, report, `节点 ${task.nodeId} 回报`)
@@ -701,6 +723,7 @@ export class ResearchEngine {
     const ledger = this.hub.openLedger(root)
     if (ledger.getProject()?.state !== "running") return
     ledger.pauseProject("budget_exhausted")
+    this.clearRetriesForRoot(root)
     this.clearDeadline(root)
     this.hub.notifyChanged(root)
     const main = ledger.getMainSession()
@@ -772,8 +795,70 @@ export class ResearchEngine {
     }
   }
 
+  private hasPendingWait(ledger: ResearchLedger, sess: SessionRow): boolean {
+    if (sess.role !== "main" || sess.pauseReason !== "wait") return false
+    if (sess.waiting.length > 0) {
+      return sess.waiting.every((tid) => {
+        const t = ledger.getTask(tid)
+        return Boolean(t && ["running", "queued"].includes(t.status))
+      })
+    }
+    return ledger.listTasks({ status: ["running", "queued"] }).length > 0
+  }
+
+  private scheduleRetry(root: string, sessionId: string, expectedGen: number, streak: number, delayMs: number): void {
+    this.clearRetry(sessionId)
+    const maxRetries = ERROR_LIMIT - 1
+    const fire = async () => {
+      this.retryTimers.delete(sessionId)
+      let ledger: ResearchLedger
+      try {
+        ledger = this.hub.openLedger(root)
+      } catch {
+        return
+      }
+      const project = ledger.getProject()
+      const sess = ledger.getSession(sessionId)
+      if (!project || project.state !== "running" || project.generation !== expectedGen) return
+      if (!sess || sess.activeExec || sess.pauseReason) return
+      if (sess.role === "node" && sess.taskId && ledger.getTask(sess.taskId)?.status !== "running") return
+      const waitNote = delayMs >= 1000 ? `等待 ${Math.round(delayMs / 1000)} 秒后` : ""
+      await this.sendTurn(
+        root,
+        sessionId,
+        `【Research 自动推进】上一轮执行出错，已${waitNote}自动重试（第 ${streak}/${maxRetries} 次）。`,
+        "错误重试",
+        expectedGen,
+      )
+    }
+    const timer = setTimeout(() => {
+      void fire().catch(() => {})
+    }, Math.max(0, delayMs))
+    timer.unref?.()
+    this.retryTimers.set(sessionId, { root, generation: expectedGen, timer })
+  }
+
+  private clearRetry(sessionId: string): void {
+    const entry = this.retryTimers.get(sessionId)
+    if (entry) {
+      clearTimeout(entry.timer)
+      this.retryTimers.delete(sessionId)
+    }
+  }
+
+  private clearRetriesForRoot(root: string): void {
+    for (const [sid, entry] of this.retryTimers) {
+      if (entry.root === root) {
+        clearTimeout(entry.timer)
+        this.retryTimers.delete(sid)
+      }
+    }
+  }
+
   dispose(): void {
     for (const timer of this.deadlineTimers.values()) clearTimeout(timer)
     this.deadlineTimers.clear()
+    for (const entry of this.retryTimers.values()) clearTimeout(entry.timer)
+    this.retryTimers.clear()
   }
 }

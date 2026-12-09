@@ -38,7 +38,10 @@ function roleInstructions(role: Role): string {
     return [
       "Role: main research coordinator.",
       "Boundary: you have ONLY read/glob/grep native tools and cannot create or edit workspace files directly. Delegate code/experiment/file-writing work to node sessions via research_propose + research_dispatch, or copy an existing frozen artifact via export_to.",
-      "Workflow: propose well-scoped nodes (use depends_on and route_tag for branches/alternatives), dispatch them, call research_wait while nodes run, synthesize evidence, bind key claims via knowledge_refs on research_publish, use grounded_in (evidential basis) vs motivated_by (inspiration) and field checks[] where claims cite frozen JSON metrics, and finish with research_publish + research_conclude.",
+      "Workflow: propose well-scoped nodes (after wave 1, attach follow-ups via parent_id for non-blocking refine/review/revise/retry/branch lineage, depends_on for hard done prerequisites, or root=true for an independent branch; use route_tag for alternatives), dispatch them, call research_wait while nodes run, synthesize evidence, bind key claims via knowledge_refs on research_publish, use grounded_in (evidential basis) vs motivated_by (inspiration) and field checks[] where claims cite frozen JSON metrics, and finish with research_publish + research_conclude.",
+      "Verification: before concluding as answered, ensure the final deliverable itself has independent verification/blind review (not merely an earlier draft); if a verification node ended blocked/failed or a specialist reported unresolved high-severity defects, dispatch a targeted follow-up node (parent_id) instead of concluding as answered.",
+      "Budget & probing: do not skip independent final verification to save turns when no cap is active (tighten dispatch only in budget_snapshot.phase='wind_down'); probe uncertain high-risk lemmas or compare alternatives before heavy multi-node commitment.",
+      "Convergence: once a complete deliverable passes independent blind review with no remaining substantive mathematical or logical gaps, conclude directly—do not spawn repeated formatting-only, wording-polish, or redundant re-check nodes, and do not split final assembly into many tiny sequential synthesis nodes (prefer one cohesive assembly node plus at most one targeted revision node if substantive gaps arise).",
       "Use research_wait(ask_user=...) only when goal ambiguity or major cost/scope tradeoffs truly require user input.",
     ].join("\n")
   }
@@ -46,6 +49,8 @@ function roleInstructions(role: Role): string {
     return [
       "Role: node execution session.",
       "Execute experiments and edits strictly inside your assigned workspace directory. Publish reproducible results via research_publish (bind supporting knowledge_refs), record verifiable findings/checks[]/revisions/retractions via research_record (distinguishing grounded_in vs motivated_by), delegate independent read-only or blind review via research_delegate when warranted, and end by calling research_finish with a concise evidence-backed summary.",
+      "Delegation discipline: use research_delegate sparingly for high-leverage substantive verification (typically 1–2 focused reviews per node; do not run 3+ draft-revision micro-loops). After fixing localized defects or minor wording, verify your edit directly and call research_finish rather than re-auditing the whole document.",
+      "Never spawn blind specialists for mechanical byte-slice transcription diffs, formatting/cross-reference sweeps, or reviewing unexecuted scripts; blind mode sees ONLY explicit inputs[], so always pass non-empty frozen refs.",
     ].join("\n")
   }
   return "Role: read-only specialist. Inspect only the materials and tools granted to you and return an evidence-backed report in your final reply."
@@ -97,7 +102,7 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
 
   // Keep the system block strictly invariant across run-state, generation, and budget phase changes to preserve KV-cache hits.
   const stableParts: string[] = [
-    clampBlock("role_instructions", roleInstructions(sess.role), 1600),
+    clampBlock("role_instructions", roleInstructions(sess.role), 2000),
     clampBlock("identity", JSON.stringify({ role: sess.role, session_id: sessionId, node_id: sess.nodeId }), 400),
     clampBlock("project", JSON.stringify({ goal: project.goal, root: ledger.root }), 1200),
   ]
@@ -108,6 +113,7 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
         JSON.stringify({
           node_id: node.id,
           question: node.question,
+          parent_id: node.parentId,
           depends_on: node.dependsOn,
           route_tag: node.routeTag,
           workspace_directory: node.workspacePath,
@@ -139,11 +145,15 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
 
   if (sess.role === "main") {
     const tasks = ledger.listTasks()
+    const allNodes = ledger.listNodes()
     const runtimeInfo = {
       state: project.state,
       generation: project.generation,
       deliverable_ref: project.deliverableRef,
       pending_question: project.pendingQuestion,
+      blocked_nodes: allNodes.filter((n) => n.status === "blocked").map((n) => n.id),
+      failed_nodes: allNodes.filter((n) => n.status === "failed").map((n) => n.id),
+      total_specialists: ledger.listSpecialists().length,
       tasks: {
         running: tasks.filter((t) => t.status === "running").map((t) => ({ id: t.id, node_id: t.nodeId })),
         queued: tasks.filter((t) => t.status === "queued").map((t) => ({ id: t.id, node_id: t.nodeId })),
@@ -153,9 +163,10 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
     const cp = ledger.getProjectCheckpoint()
     if (cp.checkpoint) pushVolatile("checkpoint", `v${cp.version}: ${cp.checkpoint}`, 1400)
 
-    const nodes = ledger.listNodes().map((n) => ({
+    const nodes = allNodes.map((n) => ({
       id: n.id,
       status: n.status,
+      parent: n.parentId,
       route: n.routeTag,
       deps: n.dependsOn,
       q: n.question.slice(0, 120),
@@ -164,15 +175,18 @@ export function buildSessionContext(ledger: ResearchLedger, sessionId: string): 
     if (nodes.length) pushVolatile("nodes", JSON.stringify(nodes), 2200)
   } else if (node) {
     if (node.checkpoint) pushVolatile("checkpoint", `v${node.checkpointVer}: ${node.checkpoint}`, 1600)
-    const specs = ledger.listSpecialists(node.id).slice(-6).map((s) => ({
-      id: s.id,
-      label: s.label,
-      mode: s.mode,
-      status: s.status,
-      report_ref: s.reportSha256 ? `spec/${s.id}` : null,
-      error: s.error,
-    }))
-    if (specs.length) pushVolatile("node_specialists", JSON.stringify(specs), 1000)
+    const allSpecs = ledger.listSpecialists(node.id)
+    if (allSpecs.length) {
+      const recent = allSpecs.slice(-6).map((s) => ({
+        id: s.id,
+        label: s.label,
+        mode: s.mode,
+        status: s.status,
+        report_ref: s.reportSha256 ? `spec/${s.id}` : null,
+        error: s.error,
+      }))
+      pushVolatile("node_specialists", JSON.stringify({ total_in_node: allSpecs.length, recent }), 1050)
+    }
   }
 
   const allKnowledge = ledger.listLatestKnowledge()

@@ -34,6 +34,7 @@ export const SUMMARY_GRACE_MS = 60_000
 const HOST_PROBE_MS = 2_000
 export const SPECIALIST_STALL_MS = 300_000
 export const SPECIALIST_TIMEOUT_MS = 3_600_000
+export const SPECIALIST_RETRY_DELAY_MS = 5_000
 export const specialistGraceForTest: { stopMs?: number; summaryMs?: number } = {}
 
 const PROGRESS_EVENTS = new Set([
@@ -254,6 +255,7 @@ export class Specialists {
     private readonly stallMs = SPECIALIST_STALL_MS,
     private readonly stopGraceMs = STOP_GRACE_MS,
     private readonly summaryGraceMs = SUMMARY_GRACE_MS,
+    private readonly retryDelayMs = SPECIALIST_RETRY_DELAY_MS,
   ) {}
 
   noteProgress(sessionID: string): void {
@@ -306,6 +308,12 @@ export class Specialists {
     if (typeof task.question !== "string" || !task.question.trim()) throw new Error(`${prefix}question is required`)
     if (task.context_mode !== undefined && task.context_mode !== "research" && task.context_mode !== "blind") {
       throw new Error(`${prefix}context_mode must be research or blind`)
+    }
+    if (task.context_mode === "blind" && (!Array.isArray(task.inputs) || task.inputs.length === 0)) {
+      throw new ResearchError(
+        "blind_inputs_required",
+        `${prefix}blind 模式专家仅能读取分配材料，必须提供非空 inputs（pub/P-…#item 或 spec/S-…）`,
+      )
     }
     return task
   }
@@ -426,9 +434,53 @@ export class Specialists {
         msgId,
       )
 
-      const exited = await this.finished(child, controller.signal)
-      const reason = limit
+      let exited = await this.finished(child, controller.signal)
+      let reason = limit
       disarm()
+
+      // P2-2: Retry once after brief backoff if initial turn failed with zero output (e.g. transient ECONNRESET/429).
+      if (exited && !reason && !signal?.aborted && Date.now() + this.retryDelayMs < deadlineAt) {
+        const initRes = sessionResult(await this.host.messages(child).catch(() => []))
+        if (initRes.outcome === "failed" && !initRes.text) {
+          const waited = await this.sleepAbortable(this.retryDelayMs, signal)
+          if (waited && !signal?.aborted) {
+            let canRetry = true
+            try {
+              this.assertProjectRunnable(root)
+            } catch {
+              canRetry = false
+            }
+            if (canRetry) {
+              const retryCtrl = new AbortController()
+              const cancelRetry = () => retryCtrl.abort()
+              signal?.addEventListener("abort", cancelRetry, { once: true })
+              limit = null
+              disarm = this.armLimits(child, deadlineAt, retryCtrl, (k) => {
+                if (retryCtrl.signal.aborted || limit) return
+                limit = k
+              })
+              try {
+                const retryMsgId = `msg_spec_${randomUUID().replaceAll("-", "")}`
+                await this.sendBudgeted(
+                  root,
+                  child,
+                  "【Research 自动推进】上一轮专家执行因临时错误未产出内容，请重新完成原定检查并给出完整报告。",
+                  `专家重试 ${specId}`,
+                  retryMsgId,
+                )
+                exited = await this.finished(child, retryCtrl.signal)
+                reason = limit
+              } catch {
+                // Preserve original failed verdict if retry cannot be sent (e.g. budget/pause/transport).
+              } finally {
+                disarm()
+                signal?.removeEventListener("abort", cancelRetry)
+              }
+            }
+          }
+        }
+      }
+
       return await this.finishChild(root, specId, child, exited, reason, signal)
     } catch (error) {
       const exited = child ? await this.stop(child).catch(() => false) : true
@@ -438,11 +490,28 @@ export class Specialists {
         error: (error instanceof Error ? error.message : String(error)).slice(0, 1800),
       })
       this.hub.notifyChanged(root)
-      return this.formatResult(finished)
+      return this.formatResult(finished, finished.nodeId ? ledger.listSpecialists(finished.nodeId).length : 0)
     } finally {
       disarm()
       signal?.removeEventListener("abort", cancel)
     }
+  }
+
+  private sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return Promise.resolve(false)
+    if (ms <= 0) return Promise.resolve(true)
+    return new Promise<boolean>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        resolve(false)
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort)
+        resolve(true)
+      }, ms)
+      timer.unref?.()
+      signal?.addEventListener("abort", onAbort, { once: true })
+    })
   }
 
   private armLimits(
@@ -627,7 +696,7 @@ export class Specialists {
           error: "专家会话被中断后没有按时停下，退出未核实",
         })
         this.hub.notifyChanged(root)
-        return this.formatResult(res)
+        return this.formatResult(res, res.nodeId ? ledger.listSpecialists(res.nodeId).length : 0)
       }
       if (summary.text) {
         const res = ledger.finishSpecialist(specId, {
@@ -637,7 +706,7 @@ export class Specialists {
           reportText: `${UNVERIFIED_MARK}\n${summary.text.trim()}`,
         })
         this.hub.notifyChanged(root)
-        return this.formatResult(res)
+        return this.formatResult(res, res.nodeId ? ledger.listSpecialists(res.nodeId).length : 0)
       }
       const res = ledger.finishSpecialist(specId, {
         status: "incomplete",
@@ -645,7 +714,7 @@ export class Specialists {
         error: summary.refusal ? `${limitCopy(limit, false)}\n${summary.refusal}` : limitCopy(limit, false),
       })
       this.hub.notifyChanged(root)
-      return this.formatResult(res)
+      return this.formatResult(res, res.nodeId ? ledger.listSpecialists(res.nodeId).length : 0)
     }
 
     if (exited && found.outcome === "succeeded" && found.text && textPrecedesTool(messages)) {
@@ -657,7 +726,7 @@ export class Specialists {
         reportText: text,
       })
       this.hub.notifyChanged(root)
-      return this.formatResult(res)
+      return this.formatResult(res, res.nodeId ? ledger.listSpecialists(res.nodeId).length : 0)
     }
 
     const v = verdict(exited, found.outcome, found.text, limit)
@@ -671,10 +740,10 @@ export class Specialists {
       reportText,
     })
     this.hub.notifyChanged(root)
-    return this.formatResult(res)
+    return this.formatResult(res, res.nodeId ? ledger.listSpecialists(res.nodeId).length : 0)
   }
 
-  private formatResult(spec: any): Record<string, unknown> {
+  private formatResult(spec: any, nodeSpecCount = 0): Record<string, unknown> {
     const reportRef = spec.reportSha256 ? `spec/${spec.id}` : null
     return {
       task_id: spec.id,
@@ -688,6 +757,11 @@ export class Specialists {
         ? {
             report_ref: reportRef,
             read_hint: `Full archived report: research_query(ref='${reportRef}', offset=0, limit=8192)`,
+          }
+        : {}),
+      ...(nodeSpecCount >= 3
+        ? {
+            delegation_hint: `本节点已委派 ${nodeSpecCount} 次专家。如核心数学/逻辑已完成核验、仅剩局部修订或格式整理，请直接收尾并调用 research_finish，避免继续多轮重审。`,
           }
         : {}),
     }

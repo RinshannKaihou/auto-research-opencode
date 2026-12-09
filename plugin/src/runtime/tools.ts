@@ -108,15 +108,27 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: "research_propose",
     description:
-      "Propose a new research node (with optional parent_id, depends_on, route_tag for parallel branches) or close an inactive node (action='close').",
+      "Propose a new research node or close an inactive node (action='close'). After any node in the current generation finishes, attach follow-ups via parent_id (non-blocking lineage: refine/review/revise/retry/branch) or depends_on (blocking until done), or pass root=true for an independent branch.",
     roles: ["main"],
     writes: true,
     parameters: {
       action: { type: "string", enum: ["propose", "close"], description: "Default: propose" },
       question: { type: "string", description: "Research question for the new node (required when proposing)" },
-      parent_id: { type: "string", description: "Optional parent node ID (e.g. X-001)" },
-      depends_on: { type: "array", items: { type: "string" }, description: "Upstream node IDs that must complete first" },
+      parent_id: {
+        type: "string",
+        description:
+          "Parent node ID for follow-up/review/revision/retry/branch lineage (non-blocking; allowed even if parent is blocked/failed/running)",
+      },
+      depends_on: {
+        type: "array",
+        items: { type: "string" },
+        description: "Hard prerequisite node IDs that must all finish 'done' before dispatch (e.g. merge/synthesis)",
+      },
       route_tag: { type: "string", description: "Optional route/branch tag for multi-route comparison" },
+      root: {
+        type: "boolean",
+        description: "Set true only to explicitly open a new independent root branch after earlier nodes have finished",
+      },
       node_id: { type: "string", description: "Target node ID when action='close'" },
       reason: { type: "string", description: "Reason when closing a node" },
     },
@@ -178,7 +190,7 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: "research_delegate",
     description:
-      "Delegate one read-only/blind specialist (pass label + question) or a parallel batch (pass tasks array). Waits for reports and archives them as spec/S-….",
+      "Delegate one read-only/blind specialist (pass label + question) or a parallel batch (pass tasks array). Use sparingly for high-leverage substantive verification (typically 1–2 focused reviews per node; avoid mechanical byte-slice diffs or repeated full re-audits). Blind mode requires non-empty inputs[].",
     roles: ["node"],
     writes: true,
     parameters: {

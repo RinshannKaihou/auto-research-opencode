@@ -55,6 +55,7 @@ async function mountPlugin(root: string, opts: Record<string, unknown> = {}) {
   const synthetics: any[] = []
   const created: any[] = []
   const transcripts = new Map<string, any[]>()
+  const waitHolders = new Map<string, () => void>()
   const locations = new Map<string, string>()
   const sessionUsage = new Map<string, { cost?: number; tokens?: any }>()
   const changed: string[] = []
@@ -104,7 +105,17 @@ async function mountPlugin(root: string, opts: Record<string, unknown> = {}) {
         return { id: input.id ?? "msg_auto" }
       },
       interrupt: async () => ({ interrupted: true }),
-      wait: async () => {},
+      wait: async ({ sessionID }: { sessionID: string }) => {
+        if (waitHolders.has(sessionID)) {
+          await new Promise<void>((resolve) => {
+            const prev = waitHolders.get(sessionID)!
+            waitHolders.set(sessionID, () => {
+              prev()
+              resolve()
+            })
+          })
+        }
+      },
       context: async ({ sessionID }: { sessionID: string }) => transcripts.get(sessionID) ?? [],
     },
     rpc: {
@@ -120,7 +131,7 @@ async function mountPlugin(root: string, opts: Record<string, unknown> = {}) {
 
   const dispose = await plugin.setup(ctx)
   const flush = () => new Promise((r) => setTimeout(r, 25))
-  return { dispose, tools, hooks, events, synthetics, created, locations, sessionUsage, changed, rpc: rpcHandlers, flush }
+  return { dispose, tools, hooks, events, synthetics, created, transcripts, waitHolders, locations, sessionUsage, changed, rpc: rpcHandlers, flush }
 }
 
 describe("plugin/index.ts end-to-end", () => {
@@ -593,6 +604,76 @@ describe("plugin/index.ts end-to-end", () => {
       const ov = await host.rpc.board({ view: "overview", directory: root, sessionID: "ses_main" })
       expect(ov.budget.usedTokens).toBe(400)
       expect(ov.budget.usedCost).toBeCloseTo(0.12, 6)
+
+      // P1-3 tool layer: wave 1 root -> done -> unlinked wave 2 rejected; parent_id & root=true accepted and visible in board nodes.
+      const x1 = JSON.parse(
+        (await host.tools.get("research_propose").execute({ question: "Wave 1 probe" }, { sessionID: "ses_main", messageID: "m7" })).content,
+      )
+      await host.tools.get("research_dispatch").execute({ node_id: x1.id }, { sessionID: "ses_main", messageID: "m8" })
+      const x1Sid = host.created[0].id
+      await host.tools.get("research_finish").execute({ state: "done", summary: "Wave 1 done" }, { sessionID: x1Sid, messageID: "m9" })
+      await expect(
+        host.tools.get("research_propose").execute({ question: "Orphan wave 2" }, { sessionID: "ses_main", messageID: "m10" }),
+      ).rejects.toThrow(/parent_id|depends_on|root=true/)
+      const x2 = JSON.parse(
+        (
+          await host.tools.get("research_propose").execute(
+            { question: "Audit wave 1", parent_id: x1.id },
+            { sessionID: "ses_main", messageID: "m11" },
+          )
+        ).content,
+      )
+      expect(x2.parentId).toBe(x1.id)
+      const x3 = JSON.parse(
+        (
+          await host.tools.get("research_propose").execute(
+            { question: "Independent route", root: true },
+            { sessionID: "ses_main", messageID: "m12" },
+          )
+        ).content,
+      )
+      expect(x3.parentId).toBeNull()
+      const boardNodes = await host.rpc.board({ view: "nodes", directory: root, sessionID: "ses_main" })
+      expect(boardNodes.nodes.find((n: any) => n.id === x2.id)?.parentId).toBe(x1.id)
+    } finally {
+      await host.dispose?.()
+    }
+  })
+
+  test("P2-2 e2e: session.status retry refreshes specialist stall timer so upstream retries do not false-stall", async () => {
+    const root = makeRoot()
+    const host = await mountPlugin(root, { specialistStallMs: 60, specialistTimeoutMs: 5_000 })
+    try {
+      await host.rpc.command({ action: "auto", sessionID: "ses_main", directory: root, args: { goal: "Retry stall guard" } })
+      const x1 = JSON.parse(
+        (await host.tools.get("research_propose").execute({ question: "Node with retry specialist" }, { sessionID: "ses_main", messageID: "m1" })).content,
+      )
+      await host.tools.get("research_dispatch").execute({ node_id: x1.id }, { sessionID: "ses_main", messageID: "m2" })
+      const nodeSid = host.created[0].id
+      const expectedSpecSid = "ses_child_2"
+      host.waitHolders.set(expectedSpecSid, () => {})
+
+      const delegateP = host.tools.get("research_delegate").execute(
+        { label: "retry-safe-audit", question: "Verify theorem" },
+        { sessionID: nodeSid, messageID: "nm1" },
+      )
+      // Emit session.status retry heartbeats every 30ms past the 60ms stall window (~95ms total), then finish succeeded.
+      await new Promise((r) => setTimeout(r, 25))
+      host.events.push({ type: "session.status", id: "r1", data: { sessionID: expectedSpecSid, status: { type: "retry" } } })
+      await new Promise((r) => setTimeout(r, 35))
+      host.events.push({ type: "session.status", id: "r2", data: { sessionID: expectedSpecSid, status: { type: "retry" } } })
+      await new Promise((r) => setTimeout(r, 35))
+      host.transcripts.set(expectedSpecSid, [
+        ...(host.transcripts.get(expectedSpecSid) ?? []),
+        { type: "assistant", content: [{ type: "text", text: "Completed after retry heartbeats." }] },
+        { type: "idle", outcome: "succeeded" },
+      ])
+      host.waitHolders.get(expectedSpecSid)?.()
+      host.waitHolders.delete(expectedSpecSid)
+
+      const res = JSON.parse((await delegateP).content)
+      expect(res.status).toBe("completed")
+      expect(res.preview).toContain("Completed after retry heartbeats.")
     } finally {
       await host.dispose?.()
     }

@@ -715,19 +715,24 @@ describe("core ledger, artifacts, budget & query", () => {
         }),
       ).toThrow(/未处置的异议/)
 
-      // Publishing revised clean report unblocks answered conclude cleanly.
+      // Publishing revised clean report + independent review artifact unblocks answered conclude cleanly.
       const finalPub = ledger.publish("ses_main", {
         status: "complete",
         summary: "Final verified report",
         knowledgeRefs: [`knowledge/${kGrounded.id}@2`],
         items: [{ itemId: "report", content: "Final verified report after recompute fix" }],
       })
+      const postReviewPub = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Post-fix verification log",
+        items: [{ itemId: "review", content: "Recompute check confirmed clean" }],
+      })
       const done = ledger.conclude("ses_main", {
         summary: "Verified conclusion",
         finalRef: finalPub.ref,
         outcome: "answered",
         gaps: [],
-        review: { status: "reviewed", refs: [mRef], limitations: [] },
+        review: { status: "reviewed", refs: [postReviewPub.ref], limitations: [] },
       })
       expect(done.conclusion.outcome).toBe("answered")
     } finally {
@@ -1161,6 +1166,127 @@ describe("core ledger, artifacts, budget & query", () => {
         review: { status: "unreviewed", refs: [], limitations: ["none"] },
       })
       expect(done.conclusion.outcome).toBe("answered")
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("P1-2 conclude review gate & P1-3 Plan A node lineage enforcement across waves and generations", () => {
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("Lineage & conclude review gates", "ses_main", root)
+      ledger.startOrResume("ses_main")
+
+      // Wave 1: parallel roots require no parent_id, depends_on, or root=true.
+      const n1 = ledger.proposeNode("ses_main", { question: "Route A" })
+      const n2 = ledger.proposeNode("ses_main", { question: "Route B" })
+      expect(n1.parentId).toBeNull()
+      expect(n2.parentId).toBeNull()
+
+      const d1 = ledger.dispatchNode("ses_main", n1.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(d1.task.id, "ses_n1", root)
+      const nodePub = ledger.publish("ses_n1", {
+        status: "complete",
+        summary: "Route A draft",
+        items: [{ itemId: "answer", content: "NODE_AUTHORED_BODY" }],
+      })
+      const incSpec = ledger.createSpecialist("ses_n1", {
+        label: "failed-spec",
+        prompt: "check",
+        mode: "blind",
+        inputs: [nodePub.ref],
+        tools: ["research_read_input"],
+        fanoutLimit: 2,
+      })
+      ledger.finishSpecialist(incSpec.id, { status: "incomplete", exitVerified: true, error: "timed out", reportText: "partial" })
+      const okSpec = ledger.createSpecialist("ses_n1", {
+        label: "blind-audit",
+        prompt: "audit",
+        mode: "blind",
+        inputs: [nodePub.ref],
+        tools: ["research_read_input"],
+        fanoutLimit: 2,
+      })
+      ledger.finishSpecialist(okSpec.id, { status: "completed", exitVerified: true, reportText: "Verified solid." })
+      ledger.finishTask("ses_n1", { state: "blocked", summary: "Blocked on lemma 2" })
+
+      // Once any node in current generation finishes (even blocked/failed), bare proposeNode is rejected.
+      expect(() => ledger.proposeNode("ses_main", { question: "Unlinked follow-up" })).toThrow(/parent_id|depends_on|root=true/)
+
+      // Attaching via parent_id to a blocked node succeeds AND dispatches without blocking!
+      const nFix = ledger.proposeNode("ses_main", { question: "Repair blocked lemma 2", parentId: n1.id })
+      expect(nFix.parentId).toBe(n1.id)
+      const propEvent = ledger.listEvents(10, "node.proposed").find((e) => e.nodeId === nFix.id)
+      expect(propEvent?.payload.parentId).toBe(n1.id)
+      const dFix = ledger.dispatchNode("ses_main", nFix.id)
+      expect(dFix.task.status).toBe("queued")
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(dFix.task.id, "ses_nfix", root)
+      ledger.finishTask("ses_nfix", { state: "done", summary: "Fixed" })
+
+      // Explicit root=true opens a new independent branch after wave 1.
+      const nRoot2 = ledger.proposeNode("ses_main", { question: "Independent route C", root: true })
+      expect(nRoot2.parentId).toBeNull()
+
+      // P1-2: Main-authored novel inline synthesis citing earlier reviews cannot claim review.status='reviewed'.
+      const mainInline = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Main inline synthesis",
+        items: [{ itemId: "answer", content: "BRAND_NEW_MAIN_INLINE_TEXT" }],
+      })
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Premature reviewed on main inline",
+          finalRef: mainInline.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "reviewed", refs: [`spec/${okSpec.id}`], limitations: [] },
+        }),
+      ).toThrow(/主协调直接新写的未复核成稿/)
+
+      // Self-referential pub or incomplete-only specialist cannot satisfy review.status='reviewed'.
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Self-ref review",
+          finalRef: nodePub.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "reviewed", refs: [nodePub.ref], limitations: [] },
+        }),
+      ).toThrow(/独立的审阅产物/)
+      expect(() =>
+        ledger.conclude("ses_main", {
+          summary: "Incomplete specialist only",
+          finalRef: nodePub.ref,
+          outcome: "answered",
+          gaps: [],
+          review: { status: "reviewed", refs: [`spec/${incSpec.id}`], limitations: [] },
+        }),
+      ).toThrow(/独立的审阅产物/)
+
+      // Honest partial conclusion on mainInline is allowed (test via transaction check or conclude with byte-identical main republish).
+      const mainDup = ledger.publish("ses_main", {
+        status: "complete",
+        summary: "Byte-identical republish of node artifact",
+        items: [{ itemId: "answer", content: "NODE_AUTHORED_BODY" }],
+        isDeliverable: true,
+      })
+      const doneGen1 = ledger.conclude("ses_main", {
+        summary: "Concluded with reviewed node bytes",
+        finalRef: mainDup.ref,
+        outcome: "answered",
+        gaps: [],
+        review: { status: "reviewed", refs: [`spec/${okSpec.id}`], limitations: [] },
+      })
+      expect(doneGen1.conclusion.outcome).toBe("answered")
+
+      // Generation 2 starts a fresh wave 1: bare root proposeNode succeeds again!
+      ledger.startOrResume("ses_main", { guidance: "Start gen 2" })
+      const gen2Root = ledger.proposeNode("ses_main", { question: "Gen 2 wave 1 root" })
+      expect(gen2Root.generation).toBe(2)
+      expect(gen2Root.parentId).toBeNull()
     } finally {
       ledger.close()
     }

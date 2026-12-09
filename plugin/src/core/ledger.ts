@@ -780,10 +780,11 @@ export class ResearchLedger {
 
   proposeNode(
     sessionId: string,
-    input: { question: string; parentId?: string | null; dependsOn?: string[]; routeTag?: string | null },
+    input: { question: string; parentId?: string | null; dependsOn?: string[]; routeTag?: string | null; root?: boolean },
   ): NodeRow {
     const question = input.question.trim()
     if (!question) throw new ResearchError("invalid_question", "节点问题不能为空")
+    const parentId = input.parentId?.trim() || null
     return this.tx(() => {
       const project = this.requireProject()
       const budget = this.getBudget()
@@ -794,8 +795,19 @@ export class ResearchLedger {
       for (const dep of dependsOn) {
         if (!this.getNode(dep)) throw new ResearchError("node_not_found", `依赖节点不存在：${dep}`)
       }
-      if (input.parentId && !this.getNode(input.parentId)) {
-        throw new ResearchError("node_not_found", `父节点不存在：${input.parentId}`)
+      if (parentId && !this.getNode(parentId)) {
+        throw new ResearchError("node_not_found", `父节点不存在：${parentId}`)
+      }
+      const hasFinishedInGen = Boolean(
+        this.db
+          .query("SELECT 1 FROM nodes WHERE generation = ? AND status IN ('done', 'blocked', 'failed') LIMIT 1")
+          .get(project.generation),
+      )
+      if (hasFinishedInGen && !parentId && dependsOn.length === 0 && !input.root) {
+        throw new ResearchError(
+          "lineage_required",
+          "当前代次已有已结束节点；提出后续节点必须指定 parent_id（细化/审查/修订/重试/分叉，非阻塞）或 depends_on（需前置全部 done 才可派发的汇聚依赖），或显式传 root=true 声明独立新支线。",
+        )
       }
       const id = this.nextId("X", "node")
       const now = nowIso()
@@ -804,9 +816,15 @@ export class ResearchLedger {
           `INSERT INTO nodes (id, generation, question, parent_id, depends_on_json, route_tag, status, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
         )
-        .run(id, project.generation, question, input.parentId ?? null, JSON.stringify(dependsOn), input.routeTag ?? null, now, now)
+        .run(id, project.generation, question, parentId, JSON.stringify(dependsOn), input.routeTag ?? null, now, now)
       this.db.query("UPDATE budgets SET used_nodes = used_nodes + 1, updated_at = ? WHERE id = 1").run(now)
-      this.appendEventInTx(project.generation, sessionId, id, "node.proposed", { question, dependsOn, routeTag: input.routeTag ?? null })
+      this.appendEventInTx(project.generation, sessionId, id, "node.proposed", {
+        question,
+        parentId,
+        dependsOn,
+        routeTag: input.routeTag ?? null,
+        ...(input.root ? { root: true } : {}),
+      })
       return this.getNode(id)!
     })
   }
@@ -2218,6 +2236,9 @@ export class ResearchLedger {
           )
         }
       }
+      if (input.review.status === "reviewed") {
+        this.verifyReviewedRefsInTx(resolvedFinal.pub!, resolvedFinal.sha256, input.review.refs)
+      }
       const now = nowIso()
       this.db
         .query(
@@ -2257,6 +2278,82 @@ export class ResearchLedger {
       return { conclusion: this.getConclusion(conclusion.generation)!, exported }
     } catch (error) {
       return { conclusion, exportError: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  private verifyReviewedRefsInTx(finalPub: PublicationRow, finalSha: string, reviewRefs: string[]): void {
+    const nodeAuthoredSameSha = Boolean(
+      this.db
+        .query(
+          `SELECT 1 FROM publication_items pi
+           JOIN publications p ON p.id = pi.pub_id
+           WHERE pi.sha256 = ? AND p.node_id IS NOT NULL LIMIT 1`,
+        )
+        .get(finalSha),
+    )
+    const isMainNovelSynthesis = finalPub.nodeId === null && !nodeAuthoredSameSha
+    const pubSeq = (pubId: string): number | null =>
+      (
+        this.db
+          .query(
+            "SELECT id FROM events WHERE kind = 'publication.created' AND json_extract(payload_json, '$.pubId') = ? ORDER BY id ASC LIMIT 1",
+          )
+          .get(pubId) as { id: number } | null
+      )?.id ?? null
+    const specSeq = (specId: string): number | null =>
+      (
+        this.db
+          .query(
+            "SELECT id FROM events WHERE kind = 'specialist.finished' AND json_extract(payload_json, '$.id') = ? ORDER BY id DESC LIMIT 1",
+          )
+          .get(specId) as { id: number } | null
+      )?.id ?? null
+
+    const earliest = this.db
+      .query(
+        `SELECT p.id, p.created_at FROM publications p
+         JOIN publication_items pi ON pi.pub_id = p.id
+         WHERE pi.sha256 = ? ORDER BY p.created_at ASC, p.id ASC LIMIT 1`,
+      )
+      .get(finalSha) as { id: string; created_at: string } | null
+    const anchorPubId = earliest?.id ?? finalPub.id
+    const anchorCreatedAt = earliest?.created_at ?? finalPub.createdAt
+    const anchorSeq = pubSeq(anchorPubId)
+
+    let hasIndependent = false
+    let hasPostFinal = false
+    for (const ref of reviewRefs) {
+      const parsed = parseRef(ref)
+      if (parsed.kind === "spec") {
+        const spec = this.getSpecialist(parsed.id)
+        if (!spec || spec.status !== "completed") continue
+        hasIndependent = true
+        const seq = specSeq(spec.id)
+        if ((anchorSeq !== null && seq !== null && seq > anchorSeq) || (spec.endedAt ?? spec.createdAt) > anchorCreatedAt) {
+          hasPostFinal = true
+        }
+      } else if (parsed.kind === "pub") {
+        if (parsed.id === finalPub.id || parsed.id === anchorPubId) continue
+        const rpub = this.getPublication(parsed.id)
+        if (!rpub) continue
+        hasIndependent = true
+        const seq = pubSeq(rpub.id)
+        if ((anchorSeq !== null && seq !== null && seq > anchorSeq) || rpub.createdAt > anchorCreatedAt) {
+          hasPostFinal = true
+        }
+      }
+    }
+    if (!hasIndependent) {
+      throw new ResearchError(
+        "invalid_review_refs",
+        "review.status='reviewed' 必须至少引用一条独立的审阅产物（已完成的 spec/S-xxx 或不同于 final_ref 的 pub/P-xxx）；请补充独立复核，或改用 partial / unreviewed。",
+      )
+    }
+    if (isMainNovelSynthesis && !hasPostFinal) {
+      throw new ResearchError(
+        "unreviewed_main_synthesis",
+        "final_ref 是主协调直接新写的未复核成稿，且所有 review.refs 均早于该成稿冻结；请先派发独立复核节点，或直接引用节点已复核的冻结成稿，或将 review.status 设为 'partial' 并在 limitations 中写明未复核范围。",
+      )
     }
   }
 

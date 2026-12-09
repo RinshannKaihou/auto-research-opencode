@@ -138,11 +138,12 @@ export function NodesTab(props: {
                       <For each={item.downstream}>
                         {(d) => {
                           const dg = statusGlyph(d.status)
+                          const viaLabel = d.via === "parent" ? " [子节点]" : " [依赖]"
                           return (
                             <text wrapMode="none">
                               <span style={{ fg: c[dg.tone] }}>{`${dg.glyph} `}</span>
                               <span style={{ fg: c.link }}>{d.id}</span>
-                              <span style={{ fg: c.muted }}>{` ${truncate(d.question, 60)}`}</span>
+                              <span style={{ fg: c.muted }}>{`${viaLabel} ${truncate(d.question, 60)}`}</span>
                             </text>
                           )
                         }}

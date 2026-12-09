@@ -167,7 +167,7 @@ export default Plugin.define({
     const engine = new ResearchEngine(
       hub,
       host,
-      positiveInt(options.concurrency, 1),
+      positiveInt(options.concurrency, 2),
       (root) => specialists.interruptActive(root),
       async (sessionID, root) => {
         await ensureUsageWatermark(sessionID, root)
@@ -178,7 +178,7 @@ export default Plugin.define({
       hub,
       host,
       (root) => engine.modelFor(root),
-      positiveInt(options.specialistFanout, 2),
+      positiveInt(options.specialistFanout, 3),
       positiveInt(options.specialistTimeoutMs, SPECIALIST_TIMEOUT_MS),
       positiveInt(options.specialistStallMs, SPECIALIST_STALL_MS),
       specialistGraceForTest.stopMs ?? STOP_GRACE_MS,
@@ -213,6 +213,7 @@ export default Plugin.define({
       } else if (type === "session.status") {
         const statusType = event.data?.status?.type
         specialists.noteBusy(sessionID, statusType)
+        if (statusType === "retry") specialists.noteProgress(sessionID)
         if (statusType === "idle") verifiedIdle = true
       } else if (
         type === "session.idle" ||

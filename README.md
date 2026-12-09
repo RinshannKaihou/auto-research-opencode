@@ -43,8 +43,8 @@
      {
        "package": "/Users/<你>/work/agent-research/auto-research-opencode/plugin",
        "options": {
-         "concurrency": 1,
-         "specialistFanout": 2,
+         "concurrency": 2,
+         "specialistFanout": 3,
          "specialistStallMs": 300000,
          "specialistTimeoutMs": 3600000
        }

@@ -30,8 +30,43 @@ describe("context, ten tools, guards, and commands", () => {
       const ctx1 = buildSessionContext(ledger, "ses_main")!
       expect(ctx1.stable).toContain("## role_instructions")
       expect(ctx1.stable).toContain("## project")
+      expect(ctx1.stable).not.toContain("...[truncated]")
+      expect(ctx1.stable).toContain("Verification:")
+      expect(ctx1.stable).toContain("Convergence:")
+      expect(ctx1.stable).toContain("parent_id")
       expect(ctx1.volatile).toContain("## project_runtime")
+      expect(ctx1.volatile).toContain('"blocked_nodes":[]')
+      expect(ctx1.volatile).toContain('"total_specialists":0')
       expect(ctx1.volatile).not.toContain("## budget_snapshot")
+
+      // Node parent_id appears in both node task block and main volatile nodes list, and blocked_nodes surfaces in project_runtime.
+      const n1 = ledger.proposeNode("ses_main", { question: "Root wave 1" })
+      const d1 = ledger.dispatchNode("ses_main", n1.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(d1.task.id, "ses_n1", root)
+      ledger.finishTask("ses_n1", { state: "blocked", summary: "Blocked lemma" })
+      const n2 = ledger.proposeNode("ses_main", { question: "Repair child", parentId: n1.id })
+      const d2 = ledger.dispatchNode("ses_main", n2.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(d2.task.id, "ses_n2", root)
+      const mainWithNodes = buildSessionContext(ledger, "ses_main")!
+      expect(mainWithNodes.volatile).toContain(`"blocked_nodes":["${n1.id}"]`)
+      expect(mainWithNodes.volatile).toContain(`"parent":"${n1.id}"`)
+      const childCtx = buildSessionContext(ledger, "ses_n2")!
+      expect(childCtx.stable).toContain(`"parent_id":"${n1.id}"`)
+      expect(childCtx.stable).toContain("Delegation discipline:")
+      expect(childCtx.stable).not.toContain("...[truncated]")
+      const sp = ledger.createSpecialist("ses_n2", {
+        label: "check",
+        prompt: "verify",
+        mode: "research",
+        inputs: [],
+        tools: ["read"],
+        fanoutLimit: 3,
+      })
+      ledger.finishSpecialist(sp.id, { status: "completed", exitVerified: true, reportText: "ok" })
+      const childWithSpec = buildSessionContext(ledger, "ses_n2")!
+      expect(childWithSpec.volatile).toContain('"total_in_node":1')
 
       ledger.setBudget("ses_main", { maxTurns: 10 }, "test cap")
       const ctx2 = buildSessionContext(ledger, "ses_main")!
@@ -133,6 +168,13 @@ describe("context, ten tools, guards, and commands", () => {
     expect(() =>
       validateArgs({ action: "revise", ref: "knowledge/K-001@1", status: "superseded", reason: "bypass" }, recordSpec),
     ).toThrow(/status must be one of active, challenged, retracted/)
+
+    const proposeSpec = TOOLS.find((t) => t.name === "research_propose")!.parameters
+    expect(validateArgs({ question: "Branch", parent_id: "X-001", root: false }, proposeSpec)).toEqual({
+      question: "Branch",
+      parent_id: "X-001",
+      root: false,
+    })
   })
 
   test("coordinator loop guard warns, blocks, interrupts, and resets on advancing tool", () => {
