@@ -1,6 +1,6 @@
-# Auto Research · OpenCode V2 自主研究插件（v1 精简架构）
+# Auto Research · OpenCode V2 自主研究插件
 
-> **当前分支**：`cursor/v1-slim-refactor`（基于 `v0.2.11` 架构重构，生产代码较 `v0.2.11` 缩减 **~73%**，由原 TS + Python 双进程重构为**全 TypeScript / Bun + `bun:sqlite` 单进程**架构）。
+**当前版本：v0.3.0**（2026-12-10，实验版本）。基于 `v0.2.11` 进行架构重构，由原 TS + Python 双进程重构为**全 TypeScript / Bun + `bun:sqlite` 单进程**架构（生产代码 9,369 行，较 `v0.2.11` 的 32,048 行缩减 **~71%**）。版本变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 给出一个研究目标，插件在 OpenCode V2 里驱动模型自动完成规划、派发、实验、独立专家复核、综合和结项，中间无需反复催促。你可以随时插话指导、暂停或停止；所有节点、冻结材料、知识修订和结论均保存在项目目录 `.research/ledger.sqlite3` 中。
 
@@ -19,7 +19,7 @@
 
 ## 环境要求
 
-- **OpenCode V2**：宿主兼容声明沿用既有决议（以 OpenCode 2.2.5 为最低与已验证基线，不扩大正式兼容范围；早期 2.0.18 历史测试不代表当前协议已验证该版本；插件不绑死单一宿主版本，运行时不检查版本）。本重构分支另在隔离 `opencode v2.4.1`（内置 `Bun 1.4.4`）下完成基础冒烟实测，仅验证插件加载/RPC/账本读写，不代表全量宿主兼容性验证。`@opencode/plugin` 与 `@opencode/theme` 仍固定为 `2.2.5`。
+- **OpenCode V2**：宿主兼容声明沿用既有决议（以 OpenCode 2.2.5 为最低与已验证基线，不扩大正式兼容范围；早期 2.0.18 历史测试不代表当前协议已验证该版本；插件不绑死单一宿主版本，运行时不检查版本）。本版本另在隔离 `opencode v2.4.1`（内置 `Bun 1.4.4`）下完成基础冒烟实测，仅验证插件加载/RPC/账本读写，不代表全量宿主兼容性验证。`@opencode/plugin` 与 `@opencode/theme` 仍固定为 `2.2.5`。
 - **Bun**：仅需 Bun 安装依赖与运行测试；**不再需要本地 Python 3.11+ 运行时**（仅可选的隔离宿主冒烟脚本用到标准库 `python3`）。
 
 ## 安装与使用
@@ -83,7 +83,7 @@
 ## 数据代际与 v1 能力边界
 
 - **存储断代（v1/v2 断代）**：
-  - 新项目数据存放在 `<项目>/.research/ledger.sqlite3`（Schema v2，14 张表，WAL 模式；早期 alpha 的 Schema v1 库打开时自动幂等升级至 v2）与 `<项目>/.research/objects/`（SHA-256 不可变对象存储），节点工作目录位于 `<项目>/workspaces/X-xxx/`。
+  - 新项目数据存放在 `<项目>/.research/ledger.sqlite3`（Schema v2，14 张表，WAL 模式；早期开发期的 Schema v1 库打开时自动幂等升级至 v2）与 `<项目>/.research/objects/`（SHA-256 不可变对象存储），节点工作目录位于 `<项目>/workspaces/X-xxx/`。
   - 全局会话登记表为 `~/.local/share/auto-research-opencode/registry-v1.sqlite3`。
   - 本架构不再内置旧 `schema5`–`16` 与 DSH 0.6.11 原地自动升级逻辑；若目录存在旧版 `.research/state.sqlite3` 且无 `ledger.sqlite3`，插件会拒绝静默新建并明确提示切换目录或离线迁移；若二者并存，会在状态栏和启动提示中显式提醒旧库已被忽略。
 - **保留的可验证主张核心**：

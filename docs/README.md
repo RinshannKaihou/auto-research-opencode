@@ -1,5 +1,7 @@
 # 设计与规划索引
 
+> **版本说明（v0.3.0）**：本目录收录的开发计划与里程碑验证证据均对应 **`v0.2.x`（TS + Python 双进程架构）**，保留作历史设计与评审决议归档（含 M9 兼容口径等既有约束）。当前 `v0.3.0` 单进程 TypeScript/Bun 精简架构的说明见 [README.md](../README.md)、[plugin/README.md](../plugin/README.md) 与 [CHANGELOG.md](../CHANGELOG.md)。
+
 更新日期：2026-11-01。旧 R1～R4 完整路线图已废止；后续开发采用 E1 → E2 → E3，已完成能力和历史证据继续保留。
 
 本轮增量见[探索触发与决策负担开发计划](<./Exploration activation and decision overhead development plan.md>)及[交付验证](./evidence/exploration-activation/README.md)。

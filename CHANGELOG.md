@@ -1,10 +1,10 @@
 # 版本记录
 
-## v1.0.0-alpha.1（分支 `cursor/v1-slim-refactor` · 架构重构）
+## v0.3.0 · 2026-12-10
 
-基于 `v0.2.11` 进行全量精简重构（生产代码较 `v0.2.11` 的 32,048 行缩减 **~73%**，不再依赖本地 Python 运行时）：
+基于 `v0.2.11` 进行全量精简架构重构（生产代码 9,369 行，较 `v0.2.11` 的 32,048 行缩减 **~71%**，不再依赖本地 Python 运行时）：
 
-- **单进程 TypeScript / Bun + `bun:sqlite` 架构**：移除 Python 后端（`src/auto_research/`）、133 个 `method ==` 分支（含 `method in` 集合共 139 个）stdio JSONL RPC 及打包同步脚本；Server 插件直接通过 `bun:sqlite` `BEGIN IMMEDIATE` 同步事务（`WAL` + `synchronous=FULL` + `busy_timeout=30000`）管理 `<项目>/.research/ledger.sqlite3`（Schema v2，14 张表；自动幂等升级早期 alpha 的 Schema v1 库）与 `~/.local/share/auto-research-opencode/registry-v1.sqlite3`。
+- **单进程 TypeScript / Bun + `bun:sqlite` 架构**：移除 Python 后端（`src/auto_research/`）、133 个 `method ==` 分支（含 `method in` 集合共 139 个）stdio JSONL RPC 及打包同步脚本；Server 插件直接通过 `bun:sqlite` `BEGIN IMMEDIATE` 同步事务（`WAL` + `synchronous=FULL` + `busy_timeout=30000`）管理 `<项目>/.research/ledger.sqlite3`（Schema v2，14 张表；自动幂等升级早期开发期的 Schema v1 库）与 `~/.local/share/auto-research-opencode/registry-v1.sqlite3`。
 - **存储断代与旧库保护（Breaking）**：不再内置 `schema5`–`16` 与 DSH 0.6.11 原地自动升级；检测到旧版 `.research/state.sqlite3` 且无新版 `ledger.sqlite3` 时拒绝静默建新库并明确报错提示，二者并存时在状态栏与启动输出中显式警告。
 - **10 个正交研究工具与保留的核心保障**（由旧版 27 个工具收口：22 个静态定义 + 5 个 `narrow()` 窄写工具）：
   - 保留主协调只读边界与 12/20/4 循环守卫、节点隔离工作区与后台 `shell` 等待、只读/盲评专家（盲评剥离 `ref`/`path`/`sha256`）与 5min stall / 60min cap 补问安全不变量、4 维预算（`turns`/`nodes`/`seconds`/`cost`，显式限额校验）与条件 `budget_snapshot`、单轨 `tail` 上下文（静态 `system` 不含易变状态以保持 KV 缓存）与 `ephemeral` 缓存断点、`export_to` 原子导出与 SHA-256 校验。
@@ -15,7 +15,7 @@
   - `research_propose`（含 `action="close"`）收归 `main` 专属；立项必填项简化为 `question`。
   - `research_finish.state` 改为 `done | blocked | failed`；`research_wait` 新增 `ask_user`/`options` 承接向用户提问；`research_conclude` 收口为单一必填契约（移除 `draft_id`）。
   - 移除 E3 多路线探索 4 工具子系统（`research_exploration`/`research_scope`/`research_route`/`research_decide`，保留 `route_tag` 与 `depends_on`）、evidence-v1 结论草案/自动附录（`research_prepare_conclusion`）、审阅义务与销项工具（`research_dispose`/`research_narrow_scope`/`research_review_scope`）、checkpoint 投递回执 CAS、`execution_refs`/`preserve_sources` 执行来源追踪、`research_snapshot`（`S-xxx#path`）、`research_consume`、`workspace-probe`、`maintenance_cli`、旧管理子命令（`takeover`/`detach`/`exploration`/`recover`），以及外部 TLA+/TLC 形式化脚本（改为 `make test` 内置 Bun 并发回归，仅覆盖指定交错场景，不等同于 TLC 全状态空间穷举）。
-  - 宿主兼容声明沿用既有决议（M9）：以 OpenCode 2.2.5 为最低与已验证基线，早期 2.0.18 历史测试不代表当前协议兼容该版本，`@opencode/plugin` 与 `@opencode/theme` 仍固定 `2.2.5`；本分支另在隔离 `opencode v2.4.1`（Bun `1.4.4`）完成基础冒烟实测，不代表扩大正式兼容范围。
+  - 宿主兼容声明沿用既有决议（M9）：以 OpenCode 2.2.5 为最低与已验证基线，早期 2.0.18 历史测试不代表当前协议兼容该版本，`@opencode/plugin` 与 `@opencode/theme` 仍固定 `2.2.5`；本版本另在隔离 `opencode v2.4.1`（Bun `1.4.4`）完成基础冒烟实测，不代表扩大正式兼容范围。
 
 ## v0.2.11 · 2026-12-04
 

@@ -1,6 +1,6 @@
 {
   "name": "auto-research-opencode",
-  "version": "1.0.0-alpha.1",
+  "version": "0.3.0",
   "description": "Autonomous research plugin for OpenCode V2 (unified TypeScript/Bun + bun:sqlite)",
   "license": "Apache-2.0",
   "private": true,
