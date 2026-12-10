@@ -678,4 +678,88 @@ describe("plugin/index.ts end-to-end", () => {
       await host.dispose?.()
     }
   })
+
+  test("P3 e2e: node stages upstream publication via research_query(copy_to) and republishes with workspaces/<nodeId>/ prefix", async () => {
+    const root = makeRoot()
+    const host = await mountPlugin(root)
+    try {
+      await host.rpc.command({ action: "auto", sessionID: "ses_main", directory: root, args: { goal: "E2E P3 staging" } })
+      const x1 = JSON.parse(
+        (await host.tools.get("research_propose").execute({ question: "Author v1" }, { sessionID: "ses_main", messageID: "m1" })).content,
+      )
+      await host.tools.get("research_dispatch").execute({ node_id: x1.id }, { sessionID: "ses_main", messageID: "m2" })
+      const x1Sid = host.created[0].id
+      const v1Text = "# Proof\n\nOriginal 85KB-style body line 1.\n"
+      writeFileSync(join(root, "workspaces", x1.id, "answer.md"), v1Text, "utf8")
+      const p1 = JSON.parse(
+        (
+          await host.tools.get("research_publish").execute(
+            {
+              status: "complete",
+              summary: "v1 deliverable",
+              items: [{ item_id: "answer", path: `workspaces/${x1.id}/answer.md` }],
+              is_deliverable: true,
+              export_to: "answer.md",
+            },
+            { sessionID: x1Sid, messageID: "m3" },
+          )
+        ).content,
+      )
+      expect(p1.publication.items[0].relPath).toBe("answer.md")
+      await host.tools.get("research_finish").execute({ state: "done", summary: "v1 done" }, { sessionID: x1Sid, messageID: "m4" })
+
+      // Main cannot call research_query(copy_to) (read-only boundary).
+      await expect(
+        host.tools.get("research_query").execute({ ref: p1.ref, copy_to: "answer.md" }, { sessionID: "ses_main", messageID: "m5" }),
+      ).rejects.toThrow(/仅节点执行会话/)
+
+      // Wave 2 revision node stages via copy_to, edits 1 line, and republishes with workspaces/X-002/answer.md.
+      const x2 = JSON.parse(
+        (
+          await host.tools.get("research_propose").execute(
+            { question: "Revise 1 line", parent_id: x1.id },
+            { sessionID: "ses_main", messageID: "m6" },
+          )
+        ).content,
+      )
+      await host.tools.get("research_dispatch").execute({ node_id: x2.id }, { sessionID: "ses_main", messageID: "m7" })
+      const x2Sid = host.created[1].id
+
+      await expect(
+        host.tools.get("research_query").execute({ copy_to: "answer.md" }, { sessionID: x2Sid, messageID: "m8" }),
+      ).rejects.toThrow(/copy_to requires ref/)
+
+      const staged = JSON.parse(
+        (
+          await host.tools.get("research_query").execute(
+            { ref: p1.ref, copy_to: "answer.md" },
+            { sessionID: x2Sid, messageID: "m9" },
+          )
+        ).content,
+      )
+      expect(staged.path).toBe(`workspaces/${x2.id}/answer.md`)
+      expect(readFileSync(join(root, staged.path), "utf8")).toBe(v1Text)
+
+      const v2Text = v1Text.replace("line 1.", "line 1 (patched).")
+      writeFileSync(join(root, staged.path), v2Text, "utf8")
+      const p2 = JSON.parse(
+        (
+          await host.tools.get("research_publish").execute(
+            {
+              status: "complete",
+              summary: "v2 patched",
+              items: [{ item_id: "answer", path: `workspaces/${x2.id}/answer.md` }],
+              is_deliverable: true,
+              export_to: "answer.md",
+            },
+            { sessionID: x2Sid, messageID: "m10" },
+          )
+        ).content,
+      )
+      expect(p2.publication.items[0].relPath).toBe("answer.md")
+      expect(readFileSync(join(root, "answer.md"), "utf8")).toBe(v2Text)
+    } finally {
+      await host.dispose?.()
+    }
+  })
 })

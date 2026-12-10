@@ -4,15 +4,19 @@
  */
 import { Database } from "bun:sqlite"
 import { existsSync, mkdirSync } from "node:fs"
-import { dirname } from "node:path"
+import { dirname, relative, sep } from "node:path"
 import {
   ensureNodeWorkspace,
   exportObject,
   freezeFile,
+  normalizeNodeWorkspacePath,
   parseRef,
+  resolveInside,
+  stageObjectToWorkspace,
   storeBytes,
   verifyObject,
   type ExportResult,
+  type StageResult,
 } from "./artifacts"
 import { checkBudgetExhausted, computeBudgetSnapshot } from "./budget"
 import { evaluateFieldChecks } from "./checks"
@@ -1169,10 +1173,27 @@ export class ResearchLedger {
       seenIds.add(itemId)
       const itemKnowledgeRefs = this.normalizeKnowledgeRefs(item.knowledgeRefs)
       if (item.path) {
-        const obj = freezeFile(this.root, allowedBase, item.path)
+        const isNode = sess.role === "node" && Boolean(sess.nodeId)
+        const lookupPath = isNode ? normalizeNodeWorkspacePath(this.root, allowedBase, item.path) : item.path
+        let obj
+        try {
+          obj = freezeFile(this.root, allowedBase, lookupPath)
+        } catch (error) {
+          if (isNode && error instanceof ResearchError && (error.code === "file_not_found" || error.code === "path_outside_root")) {
+            const wsRel = relative(canonicalPath(this.root), canonicalPath(allowedBase)).split(sep).join("/")
+            throw new ResearchError(
+              error.code,
+              `${error.message} (node publish paths must stay inside ${wsRel}/; to revise an upstream publication, first stage it via research_query(ref="pub/P-xxx#item", copy_to="<file>"))`,
+            )
+          }
+          throw error
+        }
+        const storedRelPath = isNode
+          ? relative(canonicalPath(allowedBase), resolveInside(allowedBase, lookupPath)).split(sep).join("/")
+          : item.path
         frozen.push({
           itemId,
-          relPath: item.path,
+          relPath: storedRelPath,
           sha256: obj.sha256,
           bytes: obj.bytes,
           mime: item.mime ?? obj.mime,
@@ -2100,6 +2121,34 @@ export class ResearchLedger {
       }
       return this.getSpecialist(specialistId)!
     })
+  }
+
+  /** Copy a frozen pub/spec artifact byte-for-byte into the calling node's own workspace directory. */
+  stageToNodeWorkspace(sessionId: string, ref: string, copyTo: string): StageResult {
+    const project = this.requireProject()
+    const sess = this.getSession(sessionId)
+    if (!sess || sess.role !== "node" || !sess.nodeId) {
+      throw new ResearchError("role_violation", "仅节点执行会话可使用 research_query(copy_to) 将制品复制到节点工作区")
+    }
+    if (sess.pauseReason === "finished") {
+      throw new ResearchError("session_finished", "当前节点会话已结束，不能写入节点工作区")
+    }
+    if (project.state !== "running") {
+      throw new ResearchError("project_not_running", "研究未处于运行中状态，不能写入节点工作区")
+    }
+    const node = this.getNode(sess.nodeId)
+    const workspacePath = node?.workspacePath ?? ensureNodeWorkspace(this.root, sess.nodeId)
+    const resolved = this.resolveObjectSha(ref)
+    const canonicalRef = resolved.pub && resolved.itemId ? `pub/${resolved.pub.id}#${resolved.itemId}` : ref.trim()
+    const staged = stageObjectToWorkspace(this.root, workspacePath, canonicalRef, resolved.sha256, copyTo)
+    this.appendEvent(sessionId, sess.nodeId, "artifact.staged", {
+      ref: canonicalRef,
+      path: staged.path,
+      workspacePath: staged.workspacePath,
+      sha256: staged.sha256,
+      bytes: staged.bytes,
+    })
+    return staged
   }
 
   // ---------- Conclusion ----------

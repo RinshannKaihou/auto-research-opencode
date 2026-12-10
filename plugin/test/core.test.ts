@@ -1291,4 +1291,106 @@ describe("core ledger, artifacts, budget & query", () => {
       ledger.close()
     }
   })
+
+  test("P3 node artifact staging (copy_to) and publish workspace-prefix normalization enforce strict isolation", () => {
+    const root = makeRoot()
+    const ledger = new ResearchLedger(root)
+    try {
+      ledger.initProject("P3 staging & publish paths", "ses_main", root)
+      ledger.startOrResume("ses_main")
+
+      const n1 = ledger.proposeNode("ses_main", { question: "Author initial deliverable" })
+      const d1 = ledger.dispatchNode("ses_main", n1.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(d1.task.id, "ses_n1", root)
+      const draftBody = "# Solution\n\nComplete UTF-8 proof body with 中文 and math $\\alpha + \\beta$.\n"
+      writeFileSync(join(d1.node.workspacePath!, "answer.md"), draftBody, "utf8")
+      // Node passes project-root-style `workspaces/X-001/answer.md` to publish -> normalized cleanly!
+      const pub1 = ledger.publish("ses_n1", {
+        status: "complete",
+        summary: "Initial deliverable",
+        items: [{ itemId: "answer", path: `workspaces/${n1.id}/answer.md` }],
+        isDeliverable: true,
+        exportTo: "answer.md",
+      })
+      expect(pub1.publication.items[0]?.relPath).toBe("answer.md")
+      expect(readFileSync(join(root, "answer.md"), "utf8")).toBe(draftBody)
+      // Specialist report can also be staged later.
+      const spec = ledger.createSpecialist("ses_n1", {
+        label: "audit",
+        prompt: "Check proof",
+        mode: "blind",
+        inputs: [pub1.ref],
+        tools: ["research_read_input"],
+        fanoutLimit: 3,
+      })
+      ledger.finishSpecialist(spec.id, { status: "completed", exitVerified: true, reportText: "Referee report text" })
+      ledger.finishTask("ses_n1", { state: "done", summary: "Published v1" })
+
+      // Wave 2 revision node stages upstream deliverable byte-for-byte without manual transcription.
+      const n2 = ledger.proposeNode("ses_main", { question: "Targeted revision", parentId: n1.id })
+      const d2 = ledger.dispatchNode("ses_main", n2.id)
+      ledger.claimQueuedTasks(1)
+      ledger.bindTaskSession(d2.task.id, "ses_n2", root)
+
+      const staged = ledger.stageToNodeWorkspace("ses_n2", pub1.ref, "answer.md")
+      expect(staged.ref).toBe(pub1.ref)
+      expect(staged.workspacePath).toBe("answer.md")
+      expect(staged.path).toBe(`workspaces/${n2.id}/answer.md`)
+      expect(staged.sha256).toBe(pub1.publication.items[0]!.sha256)
+      expect(staged.bytes).toBe(Buffer.byteLength(draftBody, "utf8"))
+      expect(readFileSync(join(root, staged.path), "utf8")).toBe(draftBody)
+
+      // Leading own `workspaces/<nodeId>/` prefix on copy_to normalizes (never nests workspaces/X-002/workspaces/X-002).
+      const stagedNested = ledger.stageToNodeWorkspace("ses_n2", `spec/${spec.id}`, `workspaces/${n2.id}/refs/audit.md`)
+      expect(stagedNested.workspacePath).toBe("refs/audit.md")
+      expect(stagedNested.path).toBe(`workspaces/${n2.id}/refs/audit.md`)
+      expect(existsSync(join(d2.node.workspacePath!, "workspaces"))).toBe(false)
+      expect(readFileSync(join(root, stagedNested.path), "utf8")).toBe("Referee report text")
+
+      // Whole pub ref (without #item) resolves primary item.
+      const stagedPrimary = ledger.stageToNodeWorkspace("ses_n2", `pub/${pub1.publication.id}`, "primary_copy.md")
+      expect(stagedPrimary.ref).toBe(pub1.ref)
+      expect(stagedPrimary.sha256).toBe(pub1.publication.items[0]!.sha256)
+
+      // Security & role gates on copy_to:
+      expect(() => ledger.stageToNodeWorkspace("ses_main", pub1.ref, "answer.md")).toThrow(/仅节点执行会话/)
+      ledger.bindSpecialistSession(spec.id, "ses_spec_ro", root)
+      expect(() => ledger.stageToNodeWorkspace("ses_spec_ro", pub1.ref, "answer.md")).toThrow(/仅节点执行会话/)
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, "../X-001/answer.md")).toThrow(/escapes allowed directory/)
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, `workspaces/${n1.id}/answer.md`)).toThrow(/must stay inside/)
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, join(root, "answer.md"))).toThrow(/must be a relative path/)
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, ".git/hook")).toThrow(/\.git/)
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, ".research/x")).toThrow(/\.research/)
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, "refs")).toThrow(/directory/)
+      symlinkSync(join(root, "answer.md"), join(d2.node.workspacePath!, "link.md"))
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, "link.md")).toThrow(/symlink/i)
+      symlinkSync(join(d2.node.workspacePath!, "missing_target.md"), join(d2.node.workspacePath!, "dangling.md"))
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, "dangling.md")).toThrow(/symlink/i)
+      const k1 = ledger.recordKnowledge("ses_n2", { kind: "claim", statement: "test" })
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", `knowledge/${k1.id}@1`, "k.md")).toThrow(/不是文件对象/)
+
+      // publish() security preserved + actionable copy_to hint on missing/escaping node paths:
+      expect(() =>
+        ledger.publish("ses_n2", {
+          status: "complete",
+          summary: "Escape via prefix + ..",
+          items: [{ itemId: "a", path: `workspaces/${n2.id}/../../answer.md` }],
+        }),
+      ).toThrow(/research_query\(ref="pub\/P-xxx#item", copy_to="<file>"\)/)
+      expect(() =>
+        ledger.publish("ses_n2", {
+          status: "complete",
+          summary: "Other node workspace",
+          items: [{ itemId: "a", path: `workspaces/${n1.id}/answer.md` }],
+        }),
+      ).toThrow(/copy_to="<file>"/)
+
+      // Finished node or paused project cannot stage files.
+      ledger.finishTask("ses_n2", { state: "done", summary: "Done" })
+      expect(() => ledger.stageToNodeWorkspace("ses_n2", pub1.ref, "after_finish.md")).toThrow(/已结束/)
+    } finally {
+      ledger.close()
+    }
+  })
 })

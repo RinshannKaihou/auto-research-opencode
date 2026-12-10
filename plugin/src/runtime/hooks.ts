@@ -209,15 +209,23 @@ export async function runResearchTool(
       break
     }
     case "research_query":
-      result = queryLedger(ledger, {
-        ref: typeof args.ref === "string" ? args.ref : undefined,
-        collection: args.collection,
-        nodeId: typeof args.node_id === "string" ? args.node_id : undefined,
-        kind: typeof args.kind === "string" ? args.kind : undefined,
-        status: typeof args.status === "string" ? args.status : undefined,
-        offset: typeof args.offset === "number" ? args.offset : undefined,
-        limit: typeof args.limit === "number" ? args.limit : undefined,
-      })
+      if (args.copy_to !== undefined) {
+        if (typeof args.ref !== "string" || !args.ref.trim()) {
+          throw new Error("copy_to requires ref (e.g. pub/P-001#answer)")
+        }
+        result = ledger.stageToNodeWorkspace(sessionId, args.ref, String(args.copy_to))
+        deps.hub.notifyChanged(entry.root)
+      } else {
+        result = queryLedger(ledger, {
+          ref: typeof args.ref === "string" ? args.ref : undefined,
+          collection: args.collection,
+          nodeId: typeof args.node_id === "string" ? args.node_id : undefined,
+          kind: typeof args.kind === "string" ? args.kind : undefined,
+          status: typeof args.status === "string" ? args.status : undefined,
+          offset: typeof args.offset === "number" ? args.offset : undefined,
+          limit: typeof args.limit === "number" ? args.limit : undefined,
+        })
+      }
       break
     case "research_read_input":
       result = readSpecialistInput(

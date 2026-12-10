@@ -34,6 +34,7 @@ describe("context, ten tools, guards, and commands", () => {
       expect(ctx1.stable).toContain("Verification:")
       expect(ctx1.stable).toContain("Convergence:")
       expect(ctx1.stable).toContain("parent_id")
+      expect(ctx1.stable).toContain("unverified proof shortcuts")
       expect(ctx1.volatile).toContain("## project_runtime")
       expect(ctx1.volatile).toContain('"blocked_nodes":[]')
       expect(ctx1.volatile).toContain('"total_specialists":0')
@@ -54,7 +55,9 @@ describe("context, ten tools, guards, and commands", () => {
       expect(mainWithNodes.volatile).toContain(`"parent":"${n1.id}"`)
       const childCtx = buildSessionContext(ledger, "ses_n2")!
       expect(childCtx.stable).toContain(`"parent_id":"${n1.id}"`)
+      expect(childCtx.stable).toContain("Artifact staging:")
       expect(childCtx.stable).toContain("Delegation discipline:")
+      expect(childCtx.stable).toContain("read-only verification/audit node")
       expect(childCtx.stable).not.toContain("...[truncated]")
       const sp = ledger.createSpecialist("ses_n2", {
         label: "check",
@@ -174,6 +177,12 @@ describe("context, ten tools, guards, and commands", () => {
       question: "Branch",
       parent_id: "X-001",
       root: false,
+    })
+
+    const querySpec = TOOLS.find((t) => t.name === "research_query")!.parameters
+    expect(validateArgs({ ref: "pub/P-001#answer", copy_to: "answer.md" }, querySpec)).toEqual({
+      ref: "pub/P-001#answer",
+      copy_to: "answer.md",
     })
   })
 

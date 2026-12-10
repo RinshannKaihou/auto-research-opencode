@@ -639,7 +639,7 @@ export class ResearchEngine {
         node.parentId ? `父节点：${node.parentId}` : "",
         node.dependsOn.length ? `前置依赖节点：${node.dependsOn.join("、")}` : "",
         `工作目录：${node.workspacePath}`,
-        "请在工作目录内开展实验，用 research_publish 发布成果、research_record 记录发现，完成后调用 research_finish。",
+        "请在工作目录内开展实验（修订或整合上游产物时，先用 research_query(ref=..., copy_to=...) 字节级复制到本工作区再编辑），用 research_publish 发布成果、research_record 记录发现，完成后调用 research_finish。",
       ]
         .filter(Boolean)
         .join("\n")

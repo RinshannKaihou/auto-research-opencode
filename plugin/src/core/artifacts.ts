@@ -48,6 +48,14 @@ export interface ExportResult {
   bytes: number
 }
 
+export interface StageResult {
+  ref: string
+  workspacePath: string
+  path: string
+  sha256: string
+  bytes: number
+}
+
 export function objectsDir(root: string): string {
   return join(root, LEDGER_DIR, "objects")
 }
@@ -195,14 +203,70 @@ function assertNotReservedPath(root: string, candidatePath: string, allowRoot: b
   return rel
 }
 
-/** Atomically export a verified frozen object to a relative path inside the project root (not inside `.research/` or `.git/`). */
-export function exportObject(root: string, ref: string, sha256: string, targetRelPath: string): ExportResult {
-  if (!targetRelPath || isAbsolute(targetRelPath)) {
-    throw new ResearchError("invalid_export_path", `export_to must be a relative path inside project root: ${targetRelPath}`)
+/**
+ * Normalize a node workspace path, transparently stripping a redundant leading
+ * `workspaces/<selfNodeId>/` prefix (since native read/write/edit use project-root paths
+ * while research_publish/copy_to resolve inside the node's own workspace).
+ */
+export function normalizeNodeWorkspacePath(
+  root: string,
+  workspacePath: string,
+  rawPath: string,
+  options: { forWrite?: boolean } = {},
+): string {
+  if (!rawPath || typeof rawPath !== "string") {
+    throw new ResearchError("invalid_path", "File path is required")
   }
-  const target = resolveInside(root, targetRelPath)
-  const relFromRoot = assertNotReservedPath(root, target, false, targetRelPath)
-  // Verify the nearest existing ancestor directory stays inside root and outside reserved dirs before creating subdirectories.
+  if (rawPath.includes("\0")) {
+    throw new ResearchError("invalid_path", "File path contains null byte")
+  }
+  const trimmed = rawPath.trim()
+  if (!trimmed) throw new ResearchError("invalid_path", "File path is required")
+  if (isAbsolute(trimmed)) return trimmed
+
+  const wsRel = relative(canonicalPath(root), canonicalPath(workspacePath)).split(sep).join("/")
+  const norm = trimmed.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "")
+  if (wsRel && (norm === wsRel || norm.startsWith(`${wsRel}/`))) {
+    // For reads/publish, preserve a literal nested file only when the path has no `..` traversal segments.
+    if (!options.forWrite && !norm.split("/").includes("..")) {
+      try {
+        if (existsSync(resolveInside(workspacePath, trimmed))) return trimmed
+      } catch {}
+    }
+    const stripped = norm === wsRel ? "" : norm.slice(wsRel.length + 1)
+    if (!stripped) {
+      throw new ResearchError("invalid_path", `Path points to node workspace directory itself: ${rawPath}`)
+    }
+    return stripped
+  }
+  if (options.forWrite && (norm === "workspaces" || norm.startsWith("workspaces/"))) {
+    throw new ResearchError("path_outside_root", `copy_to must stay inside this node workspace (${wsRel}/): ${rawPath}`)
+  }
+  return trimmed
+}
+
+function atomicWriteVerified(
+  root: string,
+  baseDir: string,
+  sha256: string,
+  target: string,
+  originalTarget: string,
+  mismatchCode: string,
+  rejectSymlinkTarget: boolean,
+): Buffer {
+  let targetStat: ReturnType<typeof lstatSync> | null = null
+  try {
+    targetStat = lstatSync(target)
+  } catch {}
+  if (targetStat) {
+    if (rejectSymlinkTarget && targetStat.isSymbolicLink()) {
+      throw new ResearchError("path_outside_root", `Cannot overwrite symlink via copy_to: ${originalTarget}`)
+    }
+    if (!targetStat.isSymbolicLink() && statSync(target).isDirectory()) {
+      throw new ResearchError("not_a_file", `Target path is a directory: ${originalTarget}`)
+    }
+  }
+  // Verify the nearest existing ancestor directory stays inside baseDir and outside reserved dirs before creating subdirectories.
   let ancestor = dirname(target)
   while (!existsSync(ancestor)) {
     const parent = dirname(ancestor)
@@ -210,13 +274,13 @@ export function exportObject(root: string, ref: string, sha256: string, targetRe
     ancestor = parent
   }
   const realAncestor = canonicalPath(ancestor)
-  resolveInside(root, realAncestor)
-  assertNotReservedPath(root, realAncestor, true, targetRelPath)
+  resolveInside(baseDir, realAncestor)
+  assertNotReservedPath(baseDir, realAncestor, true, originalTarget)
   const data = verifyObject(root, sha256)
   mkdirSync(dirname(target), { recursive: true })
   const realParent = canonicalPath(dirname(target))
-  resolveInside(root, realParent)
-  assertNotReservedPath(root, realParent, true, targetRelPath)
+  resolveInside(baseDir, realParent)
+  assertNotReservedPath(baseDir, realParent, true, originalTarget)
   const tmp = `${target}.tmp.${randomUUID()}`
   try {
     writeFileSync(tmp, data)
@@ -228,11 +292,46 @@ export function exportObject(root: string, ref: string, sha256: string, targetRe
     throw error
   }
   const written = readFileSync(target)
-  const actualSha = sha256Bytes(written)
-  if (actualSha !== sha256) {
-    throw new ResearchError("export_hash_mismatch", `Export verification failed for ${targetRelPath}`)
+  if (sha256Bytes(written) !== sha256) {
+    throw new ResearchError(mismatchCode, `Write verification failed for ${originalTarget}`)
   }
+  return data
+}
+
+/** Atomically export a verified frozen object to a relative path inside the project root (not inside `.research/` or `.git/`). */
+export function exportObject(root: string, ref: string, sha256: string, targetRelPath: string): ExportResult {
+  if (!targetRelPath || isAbsolute(targetRelPath)) {
+    throw new ResearchError("invalid_export_path", `export_to must be a relative path inside project root: ${targetRelPath}`)
+  }
+  const target = resolveInside(root, targetRelPath)
+  const relFromRoot = assertNotReservedPath(root, target, false, targetRelPath)
+  const data = atomicWriteVerified(root, root, sha256, target, targetRelPath, "export_hash_mismatch", false)
   return { ref, targetPath: relFromRoot.split(sep).join("/"), sha256, bytes: data.byteLength }
+}
+
+/** Atomically copy a verified frozen object byte-for-byte into a node's own workspace directory. */
+export function stageObjectToWorkspace(
+  root: string,
+  workspacePath: string,
+  ref: string,
+  sha256: string,
+  targetRelPath: string,
+): StageResult {
+  const normalized = normalizeNodeWorkspacePath(root, workspacePath, targetRelPath, { forWrite: true })
+  if (isAbsolute(normalized)) {
+    throw new ResearchError("invalid_path", `copy_to must be a relative path inside your node workspace: ${targetRelPath}`)
+  }
+  const target = resolveInside(workspacePath, normalized)
+  const relFromWs = assertNotReservedPath(workspacePath, target, false, targetRelPath)
+  const data = atomicWriteVerified(root, workspacePath, sha256, target, targetRelPath, "stage_hash_mismatch", true)
+  const relFromRoot = relative(canonicalPath(root), target).split(sep).join("/")
+  return {
+    ref,
+    workspacePath: relFromWs.split(sep).join("/"),
+    path: relFromRoot,
+    sha256,
+    bytes: data.byteLength,
+  }
 }
 
 /**

@@ -218,7 +218,10 @@ export const TOOLS: readonly ToolDef[] = [
           type: "object",
           properties: {
             item_id: { type: "string", required: true },
-            path: { type: "string", description: "Path relative to workspace (or project root)" },
+            path: {
+              type: "string",
+              description: "Path relative to your node workspace (leading workspaces/<nodeId>/ is also accepted for nodes; project-relative for main)",
+            },
             content: { type: "string", description: "Inline UTF-8 text content when not publishing an existing file" },
             mime: { type: "string" },
             knowledge_refs: { type: "array", items: { type: "string" }, description: "Optional knowledge refs bound to this item" },
@@ -282,11 +285,16 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: "research_query",
     description:
-      "Read frozen publications/specialist reports by `ref` (UTF-8 byte paginated with offset/limit) or browse ledger collections (`summary`, `nodes`, `tasks`, `publications`, `knowledge`, `specialists`, `relations`, `events`).",
+      "Read frozen publications/specialist reports by `ref` (UTF-8 byte paginated with offset/limit), copy a frozen pub/spec artifact byte-for-byte into your node workspace via `copy_to` (node-only), or browse ledger collections (`summary`, `nodes`, `tasks`, `publications`, `knowledge`, `specialists`, `relations`, `events`).",
     roles: ["main", "node", "specialist"],
     writes: false,
     parameters: {
       ref: { type: "string", description: "Specific ref: pub/P-001#report, knowledge/K-001@1, or spec/S-001" },
+      copy_to: {
+        type: "string",
+        description:
+          "Node-only with `ref`: atomically copy a frozen pub/spec artifact byte-for-byte into your node workspace (workspace-relative path, e.g. answer.md) for direct editing without manual transcription",
+      },
       collection: {
         type: "string",
         enum: ["summary", "nodes", "tasks", "publications", "knowledge", "specialists", "relations", "events"],
