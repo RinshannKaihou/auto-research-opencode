@@ -9,7 +9,8 @@
     "jsxImportSource": "@opentui/solid",
     "allowImportingTsExtensions": true,
     "types": [
-      "node"
+      "node",
+      "bun"
     ],
     "skipLibCheck": true
   },

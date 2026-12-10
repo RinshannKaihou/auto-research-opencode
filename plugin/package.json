@@ -1,10 +1,11 @@
 {
   "name": "auto-research-opencode",
-  "version": "0.2.11",
-  "description": "Autonomous research for OpenCode V2: coordinator, node sessions, specialists and a research board",
+  "version": "0.3.0",
+  "description": "Autonomous research plugin for OpenCode V2 (unified TypeScript/Bun + bun:sqlite)",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
+  "browserslist": ["defaults"],
   "exports": {
     ".": "./index.ts",
     "./server": "./index.ts",
@@ -12,10 +13,8 @@
     "./rpc": "./rpc.ts",
     "./package.json": "./package.json"
   },
-  "files": ["index.ts", "tui.tsx", "rpc.ts", "src", "python/**/*.py", "README.md"],
+  "files": ["index.ts", "tui.tsx", "rpc.ts", "src", "README.md"],
   "scripts": {
-    "prepack": "node scripts/sync-python.mjs",
-    "sync:python": "node scripts/sync-python.mjs",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

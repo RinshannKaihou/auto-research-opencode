@@ -1,4 +1,4 @@
-# Runs the same checks as `make test`: Python pytest, plugin bun tests, and tsc.
+# Runs the same checks as `make test`: Bun tests, tsc typecheck, and production line budget.
 name: CI
 
 on:
@@ -17,20 +17,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12"]
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
-
-      - name: Setup Python
-        uses: actions/setup-python@v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install pytest
-        run: python3 -m pip install "pytest>=8"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2.2.0
